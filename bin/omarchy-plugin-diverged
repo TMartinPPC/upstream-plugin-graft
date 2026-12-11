@@ -2,21 +2,41 @@
 
 # omarchy:summary=List Omarchy plugins with local commits or unwritten changes
 # omarchy:group=plugin
-# omarchy:args=[--json] [id...]
+# omarchy:args=[--fetch] [--json] [id...]
 
 # Surveys git-managed third-party plugins in ~/.config/omarchy/plugins that
-# need grafting: local commits, an unclean working tree, a paused rebase, or
-# (for fork setups) new upstream commits. Plain plugins whose origin is the
-# creator and that carry no local work are the native 'omarchy plugin update'
-# job and are not reported. Purely local — git status and rev-list only, no
-# fetch — so it is fast enough for a bar widget to run on every shell start.
-# Plugin authors with a fork setup keep their creator repo on a remote named
-# upstream; see omarchy-plugin-fork. Upstream here always means "the remote
-# that tracks the original creator's default branch tip".
+# need grafting: local commits with incoming upstream work, an unclean working
+# tree, a paused rebase, or (for fork setups) new upstream commits. Plain
+# plugins whose origin is the creator and that carry no local work are the
+# native 'omarchy plugin update' job and are not reported. Purely local by
+# default — git status and rev-list only, no fetch — so it is fast; pass
+# --fetch to refresh graft-relevant upstream tips first.
 
 set -euo pipefail
 
+export GIT_TERMINAL_PROMPT=0
+export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -oBatchMode=yes}"
+
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+  SCRIPT_PATH="$(readlink -f "$SCRIPT_PATH" 2>/dev/null || echo "$SCRIPT_PATH")"
+fi
+SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
+COMMON_LIB=""
+for _candidate in \
+  "$SCRIPT_DIR/../lib/omarchy-plugin-graft-common.sh" \
+  "$HOME/.local/lib/omarchy-plugin-graft/omarchy-plugin-graft-common.sh"; do
+  if [[ -r $_candidate ]]; then
+    COMMON_LIB="$_candidate"
+    break
+  fi
+done
+[[ -n $COMMON_LIB ]] || { echo "omarchy-plugin-diverged: missing omarchy-plugin-graft-common.sh" >&2; exit 2; }
+# shellcheck source=../lib/omarchy-plugin-graft-common.sh
+source "$COMMON_LIB"
+
 PLUGINS_DIR="${OMARCHY_PLUGINS_DIR:-$HOME/.config/omarchy/plugins}"
+FETCH_TIMEOUT="${OMARCHY_PLUGIN_GRAFT_FETCH_TIMEOUT:-15}"
 AS_JSON=0
 DO_FETCH=0
 
@@ -25,68 +45,20 @@ fail() {
   exit 2
 }
 
-valid_plugin_id() {
-  [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $1 != *..* ]]
-}
-
-# Normalize a repo URL so the same repo compares equal across schemes:
-# git@host:path, ssh://, https://, .git suffix, case.
-norm_repo_url() {
-  local url="$1"
-  url=${url#ssh://}
-  url=${url#file://}
-  url=${url#https://}
-  url=${url#http://}
-  url=${url#git@}
-  url=${url#*@}
-  url=${url%.git}
-  url=${url//://}
-  url=${url%/}
-  printf '%s' "${url,,}"
-}
-
-# True when a remote named upstream exists and is NOT just another spelling
-# of origin — a mis-set upstream pointing at the same repo as origin would
-# make the survey compare the clone against itself.
-has_real_upstream() {
-  local dir="$1" up origin
-  git -C "$dir" remote get-url upstream >/dev/null 2>&1 || return 1
-  up=$(norm_repo_url "$(git -C "$dir" remote get-url upstream 2>/dev/null)") || return 1
-  origin=$(git -C "$dir" remote get-url origin 2>/dev/null) || return 0
-  [[ $up != "$(norm_repo_url "$origin")" ]]
-}
-
-# The remote ref standing for "the original creator's default branch tip".
-# A remote literally named upstream IS the fork declaration; its tracking
-# refs may not exist yet (added by the wizard, fetch failed), in which case
-# the placeholder ref is reported and the survey flags the plugin as
-# unresolved until a graft fetches and records the tip.
-upstream_ref() {
-  local dir="$1" ref=""
-  if has_real_upstream "$dir"; then
-    for ref in refs/remotes/upstream/HEAD refs/remotes/upstream/main refs/remotes/upstream/master; do
-      if [[ -n $(git -C "$dir" rev-parse --verify --quiet "$ref" 2>/dev/null) ]]; then
-        echo "$ref"
-        return 0
-      fi
-    done
-    echo "refs/remotes/upstream/HEAD"
-    return 0
+git_fetch_bounded() {
+  local dir="$1" remote="$2"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --kill-after=2s "$FETCH_TIMEOUT" git -C "$dir" fetch --quiet "$remote" HEAD 2>/dev/null
+  else
+    git -C "$dir" fetch --quiet "$remote" HEAD 2>/dev/null
   fi
-  for ref in refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master; do
-    if [[ -n $(git -C "$dir" rev-parse --verify --quiet "$ref" 2>/dev/null) ]]; then
-      echo "$ref"
-      return 0
-    fi
-  done
-  return 1
 }
 
 # Fetch mode: refresh every candidate's upstream tip before surveying, using
 # the same bookkeeping as graft's finish (update-ref on success only, so a
-# failed fetch keeps the last integrated tip). Without this the survey is
-# purely local and can only see what the last graft/fetch recorded.
-fetch_tips() {
+# failed fetch keeps the last integrated tip). Serialized with flock so
+# multi-monitor widget startups do not race on .git/FETCH_HEAD.
+fetch_tips_unlocked() {
   local dir up remote row ahead dirty rebasing fork
   for id in "${ids[@]}"; do
     dir="$PLUGINS_DIR/$id"
@@ -97,21 +69,38 @@ fetch_tips() {
     # fetching their origin on every badge refresh is pure waste.
     (( ! fork && ! ahead && ! dirty && ! rebasing )) && continue
     up=$(upstream_ref "$dir") || continue
-    remote=${up#refs/remotes/}
-    remote=${remote%%/*}
-    git -C "$dir" fetch --quiet "$remote" HEAD 2>/dev/null &&
+    remote=$(remote_of_ref "$up")
+    if git_fetch_bounded "$dir" "$remote"; then
       git -C "$dir" update-ref "$up" "$(git -C "$dir" rev-parse FETCH_HEAD 2>/dev/null)" 2>/dev/null || true
+    fi
   done
 }
 
-# Prints: id \t upstream-ref-or-unknown \t ahead(local) \t incoming \t dirty \t rebasing
+fetch_tips() {
+  if command -v flock >/dev/null 2>&1; then
+    local lock_key lock_dir lock_file fd
+    lock_key=$(printf '%s' "$PLUGINS_DIR" | cksum | awk '{print $1}')
+    lock_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+    lock_file="$lock_dir/omarchy-plugin-diverged-${UID}-${lock_key}.lock"
+    if exec {fd}>"$lock_file" 2>/dev/null; then
+      if flock -w 15 "$fd" 2>/dev/null; then
+        fetch_tips_unlocked
+      fi
+      exec {fd}>&-
+      return 0
+    fi
+  fi
+  fetch_tips_unlocked
+}
+
+# Prints: id \t upstream-ref-or-unknown \t ahead(local) \t incoming \t dirty \t rebasing \t fork
 survey_one() {
   local dir="$PLUGINS_DIR/$1" up="" ahead=0 incoming=0 dirty=0 rebasing=0 fork=0
 
   git -C "$dir" diff --quiet 2>/dev/null && git -C "$dir" diff --cached --quiet 2>/dev/null \
     && [[ -z $(git -C "$dir" status --porcelain 2>/dev/null) ]] || dirty=1
 
-  [[ -d $dir/.git/rebase-merge || -d $dir/.git/rebase-apply ]] && rebasing=1
+  in_rebase "$dir" && rebasing=1
   has_real_upstream "$dir" && fork=1
 
   if up=$(upstream_ref "$dir"); then
@@ -138,7 +127,11 @@ text_record() {
   (( dirty )) && parts+=("uncommitted changes")
   (( incoming > 0 )) && parts+=("$incoming upstream commit$([ "$incoming" = 1 ] || echo s) waiting")
   (( ahead > 0 )) && parts+=("$ahead local commit$([ "$ahead" = 1 ] || echo s) on top of ${up#refs/remotes/}")
-  echo "$id: ${parts[0]}${parts[1]:+; ${parts[1]}}${parts[2]:+; ${parts[2]}}${parts[3]:+; ${parts[3]}}"
+  local joined="" p
+  for p in "${parts[@]}"; do
+    joined="${joined:+$joined; }$p"
+  done
+  echo "$id: $joined"
 }
 
 json_record() {
@@ -162,7 +155,7 @@ while (( $# > 0 )); do
     ;;
   -h | --help)
     cat <<USAGE
-Usage: omarchy plugin diverged [--fetch] [--json] [id...]
+Usage: omarchy-plugin-diverged [--fetch] [--json] [id...]
 
 Surveys installed git-managed plugins for upstream commits waiting to be
 grafted, uncommitted changes, or a paused graft rebase. Plugins that merely
@@ -192,16 +185,29 @@ USAGE
   esac
 done
 
-[[ -d $PLUGINS_DIR ]] || fail "no plugins installed at $PLUGINS_DIR"
+if [[ ! -d $PLUGINS_DIR ]]; then
+  if (( AS_JSON )); then
+    echo '[]'
+    exit 1
+  fi
+  fail "no plugins installed at $PLUGINS_DIR"
+fi
 
 if (( ${#ids[@]} == 0 )); then
   for dir in "$PLUGINS_DIR"/*/; do
-    [[ -d $dir/.git ]] || continue
-    ids+=("$(basename "$dir")")
+    is_managed_plugin_dir "$dir" || continue
+    ids+=("$(basename "${dir%/}")")
   done
 fi
 
-[[ ${#ids[@]} -gt 0 ]] || (echo "No git-managed plugins installed."; exit 1)
+if (( ${#ids[@]} == 0 )); then
+  if (( AS_JSON )); then
+    echo '[]'
+  else
+    echo "No git-managed plugins installed."
+  fi
+  exit 1
+fi
 
 needs=0
 (( DO_FETCH )) && fetch_tips

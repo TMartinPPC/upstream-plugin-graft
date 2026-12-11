@@ -1,5 +1,5 @@
 #!/bin/bash
-# Automated tests for the upstream-plugin-graft CLI.
+# Automated tests for the upstream-plugin-graft CLI and Omarchy 4.6 plugin.
 #
 # Everything runs in a throwaway directory against fixture git repos, with
 # gum, gh and omarchy-shell stubbed so the suite is offline and
@@ -70,6 +70,7 @@ STUB
 
 cat >"$WORK/stubs/omarchy-shell" <<'STUB'
 #!/bin/bash
+echo "shell $*" >>"${FAKE_SHELL_LOG:-/dev/null}"
 exit 0
 STUB
 
@@ -94,6 +95,7 @@ chmod +x "$WORK/stubs"/*
 export PATH="$WORK/stubs:$PATH"
 export FAKE_GH_DIR="$WORK/gh"
 export FAKE_UPDATE_LOG="$WORK/update-stub.log"
+export FAKE_SHELL_LOG="$WORK/shell-stub.log"
 
 DIVERGED="$ROOT/bin/omarchy-plugin-diverged"
 GRAFT="$ROOT/bin/omarchy-plugin-graft"
@@ -165,15 +167,51 @@ upstream_commit() { # $1 origin basename, $2 message, $3 Service.qml content
   rm -rf "$WORK/tmpclone"
 }
 
+# ---- Omarchy 4.6 plugin manifest validation -------------------------------
+
+echo "== plugin: Omarchy 4.6 manifest validation =="
+if command -v omarchy-plugin-validate >/dev/null 2>&1; then
+  omarchy-plugin-validate "$ROOT"
+  check_eq "repo root passes omarchy-plugin-validate" 0 "$?"
+else
+  echo "  skip - omarchy-plugin-validate unavailable"
+fi
+jq -e '.["tooltip.needsSync"].one and .["tooltip.needsSync"].other' "$ROOT/i18n/en.json" >/dev/null
+check_eq "i18n/en.json defines plural tooltip strings" 0 "$?"
+
 # ---- diverged --------------------------------------------------------------
+
+echo "== diverged: empty and symlink handling =="
+empty_dir="$WORK/empty-plugins"
+mkdir -p "$empty_dir"
+out=$(OMARCHY_PLUGINS_DIR="$empty_dir" "$DIVERGED" --json)
+rc=$?
+check_eq "empty plugins dir --json emits []" "[]" "$out"
+check_eq "empty plugins dir --json exits 1" 1 "$rc"
+
+out=$(OMARCHY_PLUGINS_DIR="$WORK/nonexistent-plugins" "$DIVERGED" --json)
+rc=$?
+check_eq "missing plugins dir --json emits []" "[]" "$out"
+check_eq "missing plugins dir --json exits 1" 1 "$rc"
+
+# Symlinked dev plugin folders must be skipped even when they have a .git dir
+# and uncommitted changes.
+make_plugin_origin psym test.symlink
+git clone -q "$WORK/psym.git" "$WORK/dev-symlink-target"
+touch "$WORK/dev-symlink-target/dirty-dev-file"
+ln -s "$WORK/dev-symlink-target" "$empty_dir/test.symlink"
+out=$(OMARCHY_PLUGINS_DIR="$empty_dir" "$DIVERGED" --json)
+rc=$?
+check_eq "symlinked dev plugin folder skipped" "[]" "$out"
+check_eq "symlinked dev plugin folder exit 1" 1 "$rc"
 
 echo "== diverged: survey =="
 make_plugin_origin p1 test.one
 clone_plugin p1 test.one
 ahead_commits "$OMARCHY_PLUGINS_DIR/test.one" 2 local
 
-# New semantics: a clean carrier of local commits (nothing waiting from
-# upstream) is NOT attention, so it is not reported.
+# A clean carrier of local commits (nothing waiting from upstream) is NOT
+# attention, so it is not reported.
 out=$("$DIVERGED" --json test.one)
 check_eq "synced carrier not reported" "[]" "$out"
 "$DIVERGED" test.one >/dev/null
@@ -251,16 +289,18 @@ check_eq "plain plugin skipped by fetch survey too" "[]" "$out"
 echo "== graft: fast-forward =="
 make_fork_clone p4 test.four
 upstream_commit p4 "upstream adds file" upstream-change
+: >"$FAKE_SHELL_LOG"
 "$GRAFT" test.four --yes >/dev/null
 check_eq "ff graft exit 0" 0 "$?"
 check_eq "ff graft moved to upstream tip" "upstream adds file" "$(git -C "$OMARCHY_PLUGINS_DIR/test.four" log -1 --format=%s)"
+check_eq "graft reloads plugins via reloadPlugins (not rescanPlugins)" yes \
+  "$(grep -q 'shell -q shell reloadPlugins' "$FAKE_SHELL_LOG" && ! grep -q 'rescanPlugins' "$FAKE_SHELL_LOG" && echo yes)"
+check_eq "graft refreshes widget over ShellIpc" yes \
+  "$(grep -q 'shell -q io.github.tmartinppc.plugin-graft refresh' "$FAKE_SHELL_LOG" && echo yes)"
 "$DIVERGED" test.four >/dev/null
 check_eq "clean after ff (tracking ref recorded)" 1 "$?"
 
 echo "== graft: plain plugins route to the native updater =="
-# test.two is a clean plain clone (origin = creator, no upstream remote).
-# graft has nothing to replay for it, so it must defer to
-# 'omarchy plugin update' — the recording stub proves the handoff.
 "$GRAFT" test.two --yes >/dev/null
 check_eq "plain explicit id routed to update" yes \
   "$(grep -q '^update test.two --yes$' "$FAKE_UPDATE_LOG" && echo yes)"
@@ -269,19 +309,10 @@ check_eq "plain --all routed to update" yes \
   "$(grep -q '^update test.two --yes$' "$FAKE_UPDATE_LOG" && echo yes)"
 
 echo "== graft: self-pointing upstream remote is ignored =="
-# A mis-set 'upstream' remote whose URL is just another spelling of origin
-# (same repo, different scheme) would make graft compare the clone against
-# itself: every local commit looks merged, every remote commit looks
-# incoming. The plugin must be treated as plain and routed to the native
-# updater instead.
 make_plugin_origin p15 test.fifteen
 clone_plugin p15 test.fifteen
-# Same repo under two spellings (file:// scheme vs bare path) — the guard
-# must normalize and treat the plugin as plain.
 git -C "$OMARCHY_PLUGINS_DIR/test.fifteen" remote add upstream "file://$WORK/p15.git"
 upstream_commit p15 "upstream self tick" self-line
-# The plugin must read as plain end-to-end: no attention in the survey, and
-# the graft window hands it to the native updater instead of grafting.
 out=$("$DIVERGED" --fetch --json)
 check_eq "self-upstream plugin not flagged" "[]" \
   "$(jq -c '[.[] | select(.id == "test.fifteen")]' <<<"$out")"
@@ -292,8 +323,6 @@ check_eq "native update fast-forwarded past self-upstream" "upstream self tick" 
   "$(git -C "$OMARCHY_PLUGINS_DIR/test.fifteen" log -1 --format=%s)"
 
 echo "== graft: rebased commits are pushed to the fork =="
-# With a real fork setup (origin = fork, upstream = creator), a successful
-# graft offers to push the rebased local commits to the fork; --yes accepts.
 make_fork_clone p17 test.seventeen
 ahead_commits "$OMARCHY_PLUGINS_DIR/test.seventeen" 1 fork-local
 upstream_commit p17 "upstream push tick" push-line
@@ -309,11 +338,11 @@ make_plugin_origin p5 test.five
 clone_plugin p5 test.five
 ahead_commits "$OMARCHY_PLUGINS_DIR/test.five" 2 local
 upstream_commit p5 "upstream adds file" upstream-line
-"$GRAFT" test.five --yes >/dev/null
 gout=$("$GRAFT" test.five --yes 2>&1)
 check_eq "rebase graft exit 0" 0 "$?"
-check_eq "done summary counts upstream + kept" yes \
-  "$(grep -qE 'graft done for test\.five: 1 upstream commit integrated; 2 local commits kept on top' <<<"$gout" && echo yes)"
+head_short=$(git -C "$OMARCHY_PLUGINS_DIR/test.five" rev-parse --short HEAD)
+check_eq "done summary counts upstream + kept and real HEAD hash" yes \
+  "$(grep -qF "graft done for test.five: 1 upstream commit integrated; 2 local commits kept on top (HEAD is now $head_short)." <<<"$gout" && echo yes)"
 check_eq "history order: upstream below local" \
   "local 2
 local 1
@@ -322,8 +351,16 @@ upstream adds file" \
 check_eq "local file content kept" "local-1
 local-2" "$(tail -n2 "$OMARCHY_PLUGINS_DIR/test.five/sub/extra.txt")"
 check_eq "upstream file content merged" "upstream-line" "$(cat "$OMARCHY_PLUGINS_DIR/test.five/sub/Service.qml")"
-# New semantics: after a successful graft the plugin is a synced carrier —
-# not reported until upstream actually moves again.
+
+# Running graft again on an already-synced carrier must report up-to-date
+# without re-running rebase or reloading plugins.
+: >"$FAKE_SHELL_LOG"
+gout2=$("$GRAFT" test.five --yes 2>&1)
+check_eq "repeat graft on synced carrier exit 0" 0 "$?"
+check_eq "repeat graft reports up to date with ahead count" "test.five is up to date (2 local commits ahead)." "$gout2"
+check_eq "repeat graft does not reload plugins" no \
+  "$(grep -q 'reloadPlugins' "$FAKE_SHELL_LOG" && echo yes || echo no)"
+
 out=$("$DIVERGED" --json test.five)
 check_eq "synced carrier no longer reported" "[]" "$out"
 "$DIVERGED" test.five >/dev/null
@@ -334,24 +371,26 @@ out=$("$DIVERGED" --fetch --json test.five)
 check_eq "new upstream commit flagged" 1 "$(jq -r '.[0].incoming' <<<"$out")"
 check_eq "local count preserved" 2 "$(jq -r '.[0].ahead' <<<"$out")"
 
-echo "== graft: conflict pause and resume =="
-make_plugin_origin p6 test.six
-clone_plugin p6 test.six
-# Local commit must touch the same file AND content as upstream to conflict.
+echo "== graft: conflict pause and resume (with GIT_EDITOR=false) =="
+make_fork_clone p6 test.six
+# Local commit touches the same file AND content as upstream to conflict.
 echo local-way >"$OMARCHY_PLUGINS_DIR/test.six/sub/Service.qml"
 git -C "$OMARCHY_PLUGINS_DIR/test.six" add sub/Service.qml
 git -C "$OMARCHY_PLUGINS_DIR/test.six" commit -qm "local edits service"
 upstream_commit p6 "upstream edits service" rewritten
-"$GRAFT" test.six --yes >/dev/null 2>&1
+fork_head_before=$(git -C "$WORK/fork-p6.git" rev-parse HEAD)
+GIT_EDITOR=false "$GRAFT" test.six --yes >/dev/null 2>&1
 check_eq "conflict graft exits 1" 1 "$?"
+check_eq "conflict did not push to fork" "$fork_head_before" "$(git -C "$WORK/fork-p6.git" rev-parse HEAD)"
 out=$("$DIVERGED" --json test.six)
 check_eq "paused rebase flagged in survey" true "$(jq -r '.[0].rebaseInProgress' <<<"$out")"
 echo both >"$OMARCHY_PLUGINS_DIR/test.six/sub/Service.qml"
 git -C "$OMARCHY_PLUGINS_DIR/test.six" add sub/Service.qml
-"$GRAFT" test.six --yes >/dev/null
-check_eq "resume exits 0" 0 "$?"
+GIT_EDITOR=false "$GRAFT" test.six --yes >/dev/null
+check_eq "resume exits 0 under GIT_EDITOR=false" 0 "$?"
 check_eq "conflict resolution kept" "both" "$(cat "$OMARCHY_PLUGINS_DIR/test.six/sub/Service.qml")"
-check_eq "post-resume rebase cleared" false "$(git -C "$OMARCHY_PLUGINS_DIR/test.six" test -d .git/rebase-merge && echo true || echo false)"
+check_eq "post-resume rebase cleared" false "$([[ -d $OMARCHY_PLUGINS_DIR/test.six/.git/rebase-merge ]] && echo true || echo false)"
+check_eq "post-resume pushed resolved commit to fork" "local edits service" "$(git -C "$WORK/fork-p6.git" log -1 --format=%s)"
 out=$("$DIVERGED" --json test.six)
 check_eq "post-resume survey empty" "[]" "$out"
 
@@ -378,15 +417,14 @@ git clone -q "$WORK/p8.git" "$WORK/tmpclone"
   git push -q origin main
 )
 rm -rf "$WORK/tmpclone"
+fork8_before=$(git -C "$WORK/fork-p8.git" rev-parse HEAD)
 "$GRAFT" test.eight --yes >/dev/null 2>&1
 check_eq "failed validation exits 1" 1 "$?"
 check_eq "rolled back to pre-graft commit" "base" "$(git -C "$OMARCHY_PLUGINS_DIR/test.eight" log -1 --format=%s)"
 check_eq "manifest restored by rollback" yes "$([[ -f $OMARCHY_PLUGINS_DIR/test.eight/manifest.json ]] && echo yes)"
+check_eq "failed validation did not push to fork" "$fork8_before" "$(git -C "$WORK/fork-p8.git" rev-parse HEAD)"
 
 echo "== graft: reroute through upstream remote =="
-# With an upstream remote, graft must follow the creator even if origin is
-# broken (or is a stale fork): proven by pointing origin at a nonexistent
-# path and having upstream carry the new commit.
 make_plugin_origin p11 reroute-plugin
 clone_plugin p11 reroute-plugin
 ahead_commits "$OMARCHY_PLUGINS_DIR/reroute-plugin" 1 local
@@ -399,9 +437,6 @@ check_eq "reroute kept local commit on top" "local 1" "$(git -C "$OMARCHY_PLUGIN
 check_eq "reroute integrated creator commit" "creator-line" "$(cat "$OMARCHY_PLUGINS_DIR/reroute-plugin/sub/Service.qml")"
 
 echo "== graft: --all over several plugins =="
-# Isolated dir: --all processes every git plugin, and the main fixture zoo
-# deliberately contains broken ones (rolled-back manifest, missing origin),
-# so a whole-zoo --all legitimately exits 1.
 make_plugin_origin p9 test.nine
 make_plugin_origin pa test.ten
 W3="$WORK/plugins-w3"
@@ -417,45 +452,40 @@ ahead_commits "$W3/test.nine" 1 local
 ahead_commits "$W3/test.ten" 1 local
 upstream_commit p9 "upstream 9" upstream-9
 upstream_commit pa "upstream 10" upstream-10
+: >"$FAKE_SHELL_LOG"
 "$GRAFT" --all --yes >/dev/null
 check_eq "graft --all exit 0" 0 "$?"
+check_eq "graft --all reloads plugins once" 1 "$(grep -c 'reloadPlugins' "$FAKE_SHELL_LOG")"
 check_eq "plugin 9 grafted" "local 1" "$(git -C "$W3/test.nine" log -1 --format=%s)"
 check_eq "plugin 10 grafted" "local 1" "$(git -C "$W3/test.ten" log -1 --format=%s)"
 check_eq "plugin 9 has upstream too" "upstream 9" "$(git -C "$W3/test.nine" log --format=%s -2 | tail -1)"
 
 echo "== graft: interactive chooser (pseudo-tty) =="
-# The chooser is the path the bar widget hits. Carriers with nothing
-# incoming must NOT be listed: give test.nine real incoming upstream work,
-# then "*" picks the last menu entry ("ALL of the above").
 upstream_commit p9 "upstream chooser tick" chooser-line
 upstream_commit pa "upstream plain tick" plain-line
-# A clean plain plugin for the update-routing path: origin = creator, no
-# fork, no local commits — exactly what the native updater should handle.
 make_plugin_origin pf test.sixteen
 git clone -q "$WORK/pf.git" "$W3/test.sixteen"
 git -C "$W3/test.sixteen" config user.email t@t
 git -C "$W3/test.sixteen" config user.name T
 upstream_commit pf "upstream plain tick" plain-line
-# Chooser runs against the isolated W3 zoo so candidate sets are known.
-# test.nine and test.ten carry local commits (graft); test.sixteen is a
-# clean plain plugin (routed to the native updater).
+# Use a real fork setup on test.nine (origin = fork, upstream = creator with
+# only upstream/main fetched, no upstream/HEAD) to also verify count_ref.
+git clone -q --bare "$WORK/p9.git" "$WORK/fork-p9.git"
+git -C "$W3/test.nine" remote set-url origin "$WORK/fork-p9.git"
+git -C "$W3/test.nine" push -q --force origin main
 git -C "$W3/test.nine" remote add upstream "$WORK/p9.git"
+git -C "$W3/test.nine" fetch -q upstream main
 export OMARCHY_PLUGINS_DIR="$W3"
 if command -v script >/dev/null 2>&1; then
   export FAKE_GUM_QUEUE="$WORK/chooser-queue"
   export FAKE_GUM_MENU="$WORK/chooser-menu"
-  # Menu layout: graft candidates first, then the separated plain-update
-  # entry, the fork wizard, and "ALL of the above" last.
-  # Run 1: index 2 = the separated plain-update entry (graft candidates
-  # test.nine and test.ten come first). Runs the native updater for every
-  # pending plain plugin; the stub fast-forwards.
   printf '2\n' >"$FAKE_GUM_QUEUE"
   script -qec "$GRAFT" "$WORK/chooser-typescript" </dev/null >/dev/null
   menu_out="$(cat "$WORK/chooser-menu")"
-  check_eq "chooser listed the carrier graft entry" yes \
+  check_eq "chooser listed the carrier graft entry with upstream/main local count" yes \
     "$(grep -q 'test.nine (1 upstream commit waiting; 1 local)' <<<"$menu_out" && echo yes)"
-  check_eq "chooser keeps plain plugins out of the graft list" yes \
-    "$(grep -q 'plain update — no local commits' <<<"$menu_out" || echo yes)"
+  check_eq "chooser keeps plain plugins out of the graft list" no \
+    "$(grep -q '^test\.sixteen ' <<<"$menu_out" && echo yes || echo no)"
   check_eq "chooser offered the separated plain-update entry" yes \
     "$(grep -q "Update 1 plain plugin with 'omarchy plugin update'" <<<"$menu_out" && echo yes)"
   check_eq "chooser offered the fork wizard" yes \
@@ -476,12 +506,30 @@ if command -v script >/dev/null 2>&1; then
   script -qec "$GRAFT" "$WORK/chooser-typescript3" </dev/null >/dev/null
   check_eq "chooser ALL grafted the remaining carrier" "upstream plain tick" \
     "$(git -C "$W3/test.ten" log --format=%s -3 | grep 'upstream plain tick')"
-  unset FAKE_GUM_QUEUE FAKE_GUM_MENU
+
+  # Paused rebase must appear in chooser even when incoming == 0!
+  mkdir -p "$W3/test.ten/.git/rebase-merge"
+  printf '1\n' >"$FAKE_GUM_QUEUE"
+  # Pick "── Set up fork upstreams…" or just verify menu_out; give 0 to see menu
+  export FAKE_GUM_CONFIRM=no
+  printf '0\n' >"$FAKE_GUM_QUEUE"
+  script -qec "$GRAFT" "$WORK/chooser-typescript4" </dev/null >/dev/null
+  menu_out="$(cat "$WORK/chooser-menu")"
+  check_eq "chooser surfaces paused rebase" yes \
+    "$(grep -q 'test.ten (graft paused mid-rebase — resume)' <<<"$menu_out" && echo yes)"
+  rmdir "$W3/test.ten/.git/rebase-merge"
+  unset FAKE_GUM_CONFIRM FAKE_GUM_QUEUE FAKE_GUM_MENU
 else
   echo "  skip - script(1) unavailable"
 fi
 
-echo "== graft: chooser empty state =="
+echo "== graft: chooser empty & dirty states =="
+touch "$W3/test.ten/dirty-note"
+out=$("$GRAFT" 2>&1)
+check_eq "dirty-only state exits 0" 0 "$?"
+check_eq "dirty-only state surfaces uncommitted changes" yes "$(grep -q 'Uncommitted changes.*test.ten' <<<"$out" && echo yes)"
+rm "$W3/test.ten/dirty-note"
+
 out=$("$GRAFT" 2>&1)
 check_eq "empty state exits 0" 0 "$?"
 check_eq "empty state reports nothing waiting" yes "$(grep -q 'No upstream changes waiting' <<<"$out" && echo yes)"
@@ -492,7 +540,6 @@ check_eq "empty state suggests the fork wizard" yes "$(grep -q 'omarchy-plugin-f
 echo "== fork: refusals =="
 "$FORK" nope.plugin >/dev/null 2>&1
 check_eq "unknown plugin refused" 1 "$?"
-git -C "$W3/test.nine" remote add upstream "$WORK/p9.git"
 "$FORK" test.nine >/dev/null 2>&1
 check_eq "already-forked plugin refused" 1 "$?"
 export OMARCHY_PLUGINS_DIR="$WORK/plugins"
@@ -505,8 +552,6 @@ check_eq "ssh url" "bjarneo/plugin" "$(github_repo_of_url "git@github.com:bjarne
 check_eq "ssh:// url" "Somnius/Plugin" "$(github_repo_of_url "ssh://git@github.com/Somnius/Plugin")"
 check_eq "non-github rejected" "" "$(github_repo_of_url "https://gitlab.com/foo/bar.git" 2>/dev/null || echo "")"
 
-# Wizard tests run in an isolated plugins dir so menu indexes are stable
-# and the fixture fixtures don't pollute the survey.
 echo "== fork wizard: auto-detected GitHub fork =="
 make_plugin_origin pb test.eleven
 W1="$WORK/plugins-w1"
@@ -522,10 +567,6 @@ printf '0\n*\n' >"$FAKE_GUM_QUEUE"
 "$FORK" --yes >/dev/null 2>&1
 check_eq "wizard added auto-detected upstream" "https://github.com/realcreator/real-plugin.git" \
   "$(git -C "$W1/test.eleven" remote get-url upstream)"
-# Populate the upstream ref from the local fixture so the survey check needs
-# no network; the wizard itself tolerates a failed fetch. Plain fetch does
-# not create the tracking HEAD symref — graft does that via update-ref, so
-# mirror it with remote set-head.
 git -C "$W1/test.eleven" remote set-url upstream "$WORK/pb.git"
 git -C "$W1/test.eleven" fetch -q upstream
 git -C "$W1/test.eleven" remote set-head upstream -a
@@ -535,7 +576,7 @@ out=$("$DIVERGED" --fetch --json test.eleven)
 check_eq "upstream now resolves for graft" refs/remotes/upstream/HEAD "$(jq -r '.[0].upstream' <<<"$out")"
 export OMARCHY_PLUGINS_DIR="$WORK/plugins"
 
-echo "== fork wizard: manual URL entry =="
+echo "== fork wizard: manual URL entry & safety checks =="
 make_plugin_origin pc test.twelve
 W2="$WORK/plugins-w2"
 mkdir -p "$W2"
@@ -544,12 +585,37 @@ git -C "$W2/test.twelve" config user.email t@t
 git -C "$W2/test.twelve" config user.name T
 git -C "$W2/test.twelve" remote set-url origin "https://gitlab.com/creator/plugin.git"
 export OMARCHY_PLUGINS_DIR="$W2"
+
+# Unsafe transport helper URL must be rejected.
+printf '0\n*\n' >"$FAKE_GUM_QUEUE"
+export FAKE_GUM_INPUT="ext::sh -c true"
+"$FORK" --yes >/dev/null 2>&1
+check_eq "wizard rejected ext:: transport URL" no \
+  "$(git -C "$W2/test.twelve" remote get-url upstream >/dev/null 2>&1 && echo yes || echo no)"
+
+# Self-pointing URL (same as origin) must be rejected.
+printf '0\n*\n' >"$FAKE_GUM_QUEUE"
+export FAKE_GUM_INPUT="https://gitlab.com/creator/plugin"
+"$FORK" --yes >/dev/null 2>&1
+check_eq "wizard rejected self-pointing upstream URL" no \
+  "$(git -C "$W2/test.twelve" remote get-url upstream >/dev/null 2>&1 && echo yes || echo no)"
+
+# Valid manual URL succeeds.
 printf '0\n*\n' >"$FAKE_GUM_QUEUE"
 export FAKE_GUM_INPUT="https://github.com/manualcreator/manual-plugin"
 "$FORK" --yes >/dev/null 2>&1
 check_eq "wizard added manual upstream" "https://github.com/manualcreator/manual-plugin" \
   "$(git -C "$W2/test.twelve" remote get-url upstream)"
-unset FAKE_GUM_INPUT FAKE_GUM_QUEUE OMARCHY_PLUGINS_DIR
+
+# Self-pointing upstream already present on disk is surfaced for removal.
+git -C "$W2/test.twelve" remote set-url upstream "https://gitlab.com/creator/plugin.git"
+export FAKE_GUM_MENU="$WORK/wizard-self-menu"
+printf '*\n' >"$FAKE_GUM_QUEUE"
+"$FORK" --yes >/dev/null 2>&1
+check_eq "wizard flags existing self-pointing upstream" yes \
+  "$(grep -q 'upstream points to origin' "$WORK/wizard-self-menu" && echo yes)"
+
+unset FAKE_GUM_INPUT FAKE_GUM_QUEUE FAKE_GUM_MENU OMARCHY_PLUGINS_DIR
 
 # ---- summary ----------------------------------------------------------------
 

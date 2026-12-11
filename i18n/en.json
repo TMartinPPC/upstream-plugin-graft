@@ -1,0 +1,6 @@
+{
+  "tooltip.needsSync": {
+    "one": "%1 plugin needs upstream sync — click to graft",
+    "other": "%1 plugins need upstream sync — click to graft"
+  }
+}
