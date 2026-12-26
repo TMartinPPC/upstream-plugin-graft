@@ -113,6 +113,19 @@ in_rebase() {
   [[ -d $dir/.git/rebase-merge || -d $dir/.git/rebase-apply ]]
 }
 
+# Friendly display name from manifest.json (.name), falling back to plugin id.
+plugin_display_name() {
+  local dir="$1" id="$2" name=""
+  if [[ -r $dir/manifest.json ]]; then
+    name=$(jq -r '.name // empty' "$dir/manifest.json" 2>/dev/null || true)
+  fi
+  if [[ -n $name ]]; then
+    printf '%s' "$name"
+  else
+    printf '%s' "$id"
+  fi
+}
+
 # Best-effort refresh of the bar badge across all monitors via ShellIpc.
 refresh_graft_widget() {
   if command -v omarchy-shell >/dev/null 2>&1; then

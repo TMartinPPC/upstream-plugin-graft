@@ -2,7 +2,7 @@
 
 # omarchy:summary=Graft upstream changes onto locally-modified Omarchy plugins
 # omarchy:group=plugin
-# omarchy:args=[id | --all] [--yes]
+# omarchy:args=[id | --all] [--reset] [--yes]
 
 # `omarchy plugin update` refuses to fast-forward a plugin you have committed
 # to. This tool is the missing half: it fetches the original creator's default
@@ -10,7 +10,8 @@
 # and upstream's arrive. When you have no local commits it behaves exactly like
 # `omarchy plugin update` (review diff, confirm, fast-forward). A conflict
 # pauses the rebase mid-flight; resolve the listed files, `git add` them, and
-# run this command again for the same plugin to continue.
+# run this command again for the same plugin to continue — or abort/switch back
+# to the original plugin right from the interactive menu.
 #
 # Plugin authors who pushed their work to a GitHub fork (see
 # omarchy-plugin-fork) keep the creator repo on a remote named upstream; graft
@@ -42,6 +43,7 @@ source "$COMMON_LIB"
 
 PLUGINS_DIR="${OMARCHY_PLUGINS_DIR:-$HOME/.config/omarchy/plugins}"
 ASSUME_YES=0
+RESET_MODE=0
 GRAFTED_ANY=0
 LAST_GRAFT_CHANGED=0
 LAST_GRAFT_REBASED=0
@@ -65,6 +67,14 @@ confirm() {
   fi
 }
 
+plural() { # $1 count, $2 singular, $3 plural
+  if [[ $1 == 1 ]]; then
+    printf '%s %s' "$1" "$2"
+  else
+    printf '%s %s' "$1" "$3"
+  fi
+}
+
 fork_cmd() {
   if [[ -x $SCRIPT_DIR/omarchy-plugin-fork ]]; then
     echo "$SCRIPT_DIR/omarchy-plugin-fork"
@@ -75,10 +85,338 @@ fork_cmd() {
 
 print_conflicts() {
   local dir="$1" id="$2" unmerged="$3"
-  echo "$id is paused mid-rebase with unresolved conflicts:"
+  local label
+  label=$(plugin_display_name "$dir" "$id")
+  echo "$label ($id) is paused mid-update with unresolved conflicts:"
   while IFS= read -r f; do echo "  conflict: $f"; done <<<"$unmerged"
-  echo "Resolve, git add them, then run: omarchy-plugin-graft $id"
-  echo "(or run 'git -C $dir rebase --abort' to give up on this graft)"
+  echo "Folder: $dir"
+  echo "Resolve, git add them, then re-run 'omarchy-plugin-graft $id' to continue"
+  echo "(or re-run 'omarchy-plugin-graft' to cancel or switch back to the original plugin)."
+}
+
+rebase_meta_dir() {
+  local dir="$1"
+  if [[ -d $dir/.git/rebase-merge ]]; then
+    echo "$dir/.git/rebase-merge"
+  elif [[ -d $dir/.git/rebase-apply ]]; then
+    echo "$dir/.git/rebase-apply"
+  fi
+}
+
+rebase_progress_label() {
+  local dir="$1" rdir num="" total="" subj="" out=""
+  rdir=$(rebase_meta_dir "$dir")
+  if [[ -n $rdir ]]; then
+    if [[ -r $rdir/msgnum && -r $rdir/end ]]; then
+      num=$(tr -d '[:space:]' <"$rdir/msgnum")
+      total=$(tr -d '[:space:]' <"$rdir/end")
+    elif [[ -r $rdir/next && -r $rdir/last ]]; then
+      num=$(tr -d '[:space:]' <"$rdir/next")
+      total=$(tr -d '[:space:]' <"$rdir/last")
+    fi
+    if [[ -r $rdir/message ]]; then
+      subj=$(head -n1 "$rdir/message" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    fi
+  fi
+  if [[ -n $num && -n $total ]]; then
+    out="change $num of $total"
+  fi
+  if [[ -n $subj ]]; then
+    out="${out:+$out: }\"$subj\""
+  fi
+  printf '%s' "$out"
+}
+
+# Resolve every unmerged path in $dir toward either "mine" (during rebase:
+# --theirs, i.e. the user's replayed commit) or "creator" (during rebase:
+# --ours, i.e. the upstream tip), handling modify/delete conflicts too.
+resolve_conflict_side() {
+  local dir="$1" side="$2"
+  local flag="--theirs" deleted_code="UD"
+  if [[ $side == creator ]]; then
+    flag="--ours"
+    deleted_code="DU"
+  fi
+  local line xy path
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    xy=${line:0:2}
+    path=${line:3}
+    case "$xy" in
+    UU | AA | DD | AU | UA | DU | UD)
+      if [[ $xy == "$deleted_code" || $xy == DD ]]; then
+        git -C "$dir" rm -f -- "$path" >/dev/null 2>&1 || true
+      else
+        git -C "$dir" checkout "$flag" -- "$path" >/dev/null 2>&1
+        git -C "$dir" add -- "$path" >/dev/null 2>&1
+      fi
+      ;;
+    esac
+  done < <(git -C "$dir" status --porcelain)
+}
+
+# Continue (or skip if the resolution made the commit empty) a rebase step.
+step_rebase() {
+  local dir="$1"
+  if git -C "$dir" diff --cached --quiet 2>/dev/null; then
+    GIT_EDITOR=/bin/true git -C "$dir" rebase --skip >/dev/null 2>&1
+  else
+    GIT_EDITOR=/bin/true git -C "$dir" rebase --continue >/dev/null 2>&1
+  fi
+}
+
+default_agent_label() {
+  local agent=""
+  if command -v omarchy-default-agent >/dev/null 2>&1; then
+    agent=$(omarchy-default-agent 2>/dev/null || true)
+  fi
+  case "$agent" in
+  opencode) echo "OpenCode" ;;
+  claude) echo "Claude Code" ;;
+  codex) echo "Codex" ;;
+  agy) echo "Antigravity" ;;
+  copilot) echo "GitHub Copilot" ;;
+  cursor-agent) echo "Cursor CLI" ;;
+  local) echo "local model" ;;
+  pi) echo "Pi" ;;
+  omp) echo "Oh My Pi" ;;
+  ori) echo "Ori" ;;
+  grok) echo "Grok" ;;
+  hermes) echo "Hermes" ;;
+  openclaw) echo "OpenClaw" ;;
+  "") echo "default agent" ;;
+  *) echo "$agent" ;;
+  esac
+}
+
+# Build a concise, actionable prompt for Omarchy's default coding agent so it
+# reviews both sides of the conflict and recommends the best path forward.
+build_conflict_agent_prompt() {
+  local dir="$1" id="$2" label="$3" creator_url="$4" onto_sha="$5" progress="$6"
+  shift 6
+  local conflicted_list="$*"
+  cat <<PROMPT
+Help me review and resolve a git rebase conflict while updating my customized Omarchy shell plugin "$label" ($id).
+
+Context:
+  plugin folder:    $dir
+  creator repo:     ${creator_url:-unknown}
+  upstream tip:     ${onto_sha:-unknown}
+  current step:     ${progress:-rebase conflict}
+  conflicted files: $conflicted_list
+
+Please:
+1. Inspect the conflict (git status, git diff, incoming creator commits in ORIG_HEAD..${onto_sha:-FETCH_HEAD}, the custom commit currently being replayed, and any remaining commits in .git/rebase-merge/git-rebase-todo).
+2. Summarize in plain English what changed on both sides — especially whether the creator already fixed or superseded any of my custom commits, or whether my customizations still need to be merged onto the creator's changes.
+3. Recommend the best path forward (merge both, keep mine, adopt creator's / skip superseded commits, or switch back to the original plugin).
+4. IMPORTANT: Wait for my explicit go-ahead before editing files or running any git rebase/commit commands.
+5. Once I approve, resolve the conflict cleanly, check with 'omarchy plugin validate .', and either finish the rebase ('git rebase --continue' / '--skip') or leave the resolved files staged. Then let me know I can exit this agent session so omarchy-plugin-graft can reload the plugin and push to my fork.
+PROMPT
+}
+
+# Shared post-return handler after a user drops into an agent or interactive
+# shell inside $dir during a rebase conflict. Returns 0 if the whole rebase
+# finished/ended (caller should return $POST_SHELL_RC), 1 if still in rebase.
+POST_SHELL_RC=0
+handle_post_interactive_return() {
+  local dir="$1" id="$2" up="$3" label="$4" pre_head="$5" onto_sha="$6"
+  shift 6
+  POST_SHELL_RC=0
+  if ! in_rebase "$dir"; then
+    if [[ -n $onto_sha ]] && git -C "$dir" merge-base --is-ancestor "$onto_sha" HEAD 2>/dev/null; then
+      local cur_up
+      cur_up=$(upstream_ref "$dir" 2>/dev/null || echo "$up")
+      echo
+      finish "$dir" "$id" "graft" "$cur_up" "$pre_head" "$onto_sha"
+      POST_SHELL_RC=$?
+      if (( POST_SHELL_RC == 0 )); then
+        local recent
+        recent=$(git -C "$dir" log --oneline "${onto_sha}..HEAD" 2>/dev/null | head -12 || true)
+        if [[ -n $recent ]]; then
+          echo "Your commits now on top of upstream:"
+          sed 's/^/  /' <<<"$recent"
+        fi
+      fi
+      return 0
+    fi
+    echo "Update for $label is no longer in progress."
+    POST_SHELL_RC=0
+    return 0
+  fi
+
+  local -a still_unmerged=()
+  mapfile -t still_unmerged < <(git -C "$dir" diff --name-only --diff-filter=U)
+  if (( ${#still_unmerged[@]} > 0 )); then
+    local has_markers=0 f
+    for f in "${still_unmerged[@]}"; do
+      if [[ -f $dir/$f ]] && grep -qE '^(<<<<<<<|=======|>>>>>>>)' "$dir/$f"; then
+        has_markers=1
+        break
+      fi
+    done
+    if (( ! has_markers )); then
+      if confirm "Mark ${still_unmerged[*]} as resolved and continue?"; then
+        git -C "$dir" add -A -- "${still_unmerged[@]}" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+  return 1
+}
+
+# Interactive conflict resolution loop. Runs when a conflict occurs during an
+# interactive (non --yes) session so users can hand off to their default agent,
+# pick their version, creator's version, edit in $EDITOR, drop into a shell,
+# cancel, or switch back without touching git commands.
+resolve_conflicts_interactive() {
+  local dir="$1" id="$2" up="$3"
+  local label rdir onto_sha="" pre_head="" creator_url=""
+  label=$(plugin_display_name "$dir" "$id")
+  creator_url=$(git -C "$dir" remote get-url "$(remote_of_ref "$up")" 2>/dev/null || true)
+
+  # Snapshot rebase metadata upfront before any step finishes and clears it.
+  rdir=$(rebase_meta_dir "$dir")
+  if [[ -n $rdir ]]; then
+    [[ -r $rdir/onto ]] && onto_sha=$(tr -d '[:space:]' <"$rdir/onto")
+    [[ -r $rdir/orig-head ]] && pre_head=$(tr -d '[:space:]' <"$rdir/orig-head")
+  fi
+  [[ -n $onto_sha ]] || onto_sha=$(git -C "$dir" rev-parse FETCH_HEAD 2>/dev/null || true)
+  [[ -n $pre_head ]] || pre_head="ORIG_HEAD"
+
+  while in_rebase "$dir"; do
+    local -a files=()
+    mapfile -t files < <(git -C "$dir" diff --name-only --diff-filter=U)
+
+    # All conflicts for this step are resolved & staged — advance the rebase.
+    if (( ${#files[@]} == 0 )); then
+      if step_rebase "$dir"; then
+        break
+      fi
+      # Rebase paused on another conflict; loop to handle it.
+      if in_rebase "$dir"; then
+        continue
+      fi
+      echo "omarchy-plugin-graft: could not continue the update for '$id'; inspect it with 'git -C $dir status'" >&2
+      return 1
+    fi
+
+    local progress file_label
+    progress=$(rebase_progress_label "$dir")
+    if (( ${#files[@]} == 1 )); then
+      file_label="${files[0]}"
+    else
+      file_label="${#files[@]} conflicted files"
+    fi
+
+    echo
+    if [[ -n $progress ]]; then
+      echo "Conflict in $label ($progress)"
+    else
+      echo "Conflict in $label"
+    fi
+    local f
+    for f in "${files[@]}"; do
+      echo "  • $f"
+    done
+    echo "Folder: $dir"
+    echo
+
+    local -a cmenu=()
+    if command -v omarchy-agent >/dev/null 2>&1; then
+      local agent_lbl
+      agent_lbl=$(default_agent_label)
+      cmenu+=("Ask $agent_lbl to review & resolve this conflict")
+    fi
+    cmenu+=(
+      "Open $file_label in editor (then continue)"
+      "Keep my version of $file_label"
+      "Use creator's version of $file_label"
+      "Open a shell in this folder (resolve manually, then type 'exit')"
+      "Cancel update & restore previous state"
+      "Switch back to original plugin (discard all my changes)"
+      "Leave paused for later"
+    )
+    local cchoice
+    cchoice=$(printf '%s\n' "${cmenu[@]}" | gum choose --header "How would you like to handle this conflict?") || {
+      echo "Left $label paused mid-update. Folder: $dir"
+      return 0
+    }
+
+    case "$cchoice" in
+    "Ask "*" to review & resolve"*)
+      local agent_prompt
+      agent_prompt=$(build_conflict_agent_prompt "$dir" "$id" "$label" "$creator_url" "$onto_sha" "$progress" "${files[@]}")
+      echo
+      echo "Launching $(default_agent_label) in $dir."
+      echo "When you're finished, exit the agent (/exit or Ctrl+C twice) to return here and finish syncing."
+      echo
+      (cd "$dir" && omarchy-agent --inline --pick --prompt "$agent_prompt") || true
+      if handle_post_interactive_return "$dir" "$id" "$up" "$label" "$pre_head" "$onto_sha"; then
+        return "$POST_SHELL_RC"
+      fi
+      ;;
+    "Open "*" in editor"*)
+      local ed="${VISUAL:-${EDITOR:-}}"
+      if [[ -z $ed ]]; then
+        for ed in nvim vim nano vi; do
+          command -v "$ed" >/dev/null 2>&1 && break
+          ed=""
+        done
+      fi
+      if [[ -z $ed ]]; then
+        echo "No editor found (\$EDITOR is unset); open a shell or pick another option." >&2
+        continue
+      fi
+      # Word-splitting on $ed is deliberate: EDITOR may carry flags.
+      (cd "$dir" && $ed "${files[@]}") || true
+
+      # Refuse to auto-stage if git conflict markers are still present.
+      local -a remaining_markers=()
+      for f in "${files[@]}"; do
+        if [[ -f $dir/$f ]] && grep -qE '^(<<<<<<<|=======|>>>>>>>)' "$dir/$f"; then
+          remaining_markers+=("$f")
+        fi
+      done
+      if (( ${#remaining_markers[@]} > 0 )); then
+        echo "Conflict markers (<<<<<<< / ======= / >>>>>>>) still found in: ${remaining_markers[*]}"
+        echo "Finish removing them, or pick another option below."
+        continue
+      fi
+      git -C "$dir" add -A -- "${files[@]}" >/dev/null 2>&1 || true
+      ;;
+    "Keep my version"*)
+      resolve_conflict_side "$dir" mine
+      ;;
+    "Use creator's version"*)
+      resolve_conflict_side "$dir" creator
+      ;;
+    "Open a shell"*)
+      echo
+      echo "Opening a shell in $dir."
+      echo "Resolve the conflicts (and optionally run 'git add'), then type 'exit' to return."
+      (cd "$dir" && "${SHELL:-/bin/bash}") || true
+      if handle_post_interactive_return "$dir" "$id" "$up" "$label" "$pre_head" "$onto_sha"; then
+        return "$POST_SHELL_RC"
+      fi
+      ;;
+    "Cancel update"*)
+      abort_rebase "$id"
+      return $?
+      ;;
+    "Switch back to original plugin"*)
+      reset_to_original "$id"
+      return $?
+      ;;
+    "Leave paused"*)
+      echo
+      echo "Left $label paused mid-update."
+      echo "Folder: $dir"
+      echo "Click the Plugin Graft badge or run 'omarchy-plugin-graft' whenever you're ready to resume or cancel."
+      return 0
+      ;;
+    esac
+  done
+
+  finish "$dir" "$id" "graft" "$up" "$pre_head" "$onto_sha"
 }
 
 finish() {
@@ -111,8 +449,8 @@ finish() {
   integrated=$(git -C "$dir" rev-list --count "${pre_head}..${onto_sha}" 2>/dev/null) || integrated=0
   kept=$(git -C "$dir" rev-list --count "${onto_sha}..HEAD" 2>/dev/null) || kept=0
   (( kept > 0 )) && LAST_GRAFT_REBASED=1
-  local msg="$what done for $id: $integrated upstream commit$([ "$integrated" = 1 ] || echo s) integrated"
-  (( kept > 0 )) && msg+="; $kept local commit$([ "$kept" = 1 ] || echo s) kept on top"
+  local msg="$what done for $id: $(plural "$integrated" "upstream commit" "upstream commits") integrated"
+  (( kept > 0 )) && msg+="; $(plural "$kept" "local commit" "local commits") kept on top"
   [[ -n $head_short ]] && msg+=" (HEAD is now $head_short)"
   echo "$msg."
   return 0
@@ -123,17 +461,17 @@ resume_rebase() {
   local unmerged
   unmerged=$(git -C "$dir" diff --name-only --diff-filter=U)
   if [[ -n $unmerged ]]; then
+    if interactive && (( ! ASSUME_YES )); then
+      resolve_conflicts_interactive "$dir" "$id" "$up"
+      return $?
+    fi
     print_conflicts "$dir" "$id" "$unmerged"
     return 1
   fi
 
   # Capture the rebase target and original head before git clears rebase-merge.
-  local rebase_dir="" onto_sha="" pre_head=""
-  if [[ -d $dir/.git/rebase-merge ]]; then
-    rebase_dir="$dir/.git/rebase-merge"
-  elif [[ -d $dir/.git/rebase-apply ]]; then
-    rebase_dir="$dir/.git/rebase-apply"
-  fi
+  local rebase_dir onto_sha="" pre_head=""
+  rebase_dir=$(rebase_meta_dir "$dir")
   if [[ -n $rebase_dir ]]; then
     [[ -r $rebase_dir/onto ]] && onto_sha=$(tr -d '[:space:]' <"$rebase_dir/onto")
     [[ -r $rebase_dir/orig-head ]] && pre_head=$(tr -d '[:space:]' <"$rebase_dir/orig-head")
@@ -141,10 +479,13 @@ resume_rebase() {
   [[ -n $onto_sha ]] || onto_sha=$(git -C "$dir" rev-parse FETCH_HEAD 2>/dev/null || true)
   [[ -n $pre_head ]] || pre_head="ORIG_HEAD"
 
-  # GIT_EDITOR takes precedence over -c core.editor, so set it explicitly.
-  if ! GIT_EDITOR=/bin/true git -C "$dir" rebase --continue >/dev/null 2>&1; then
+  if ! step_rebase "$dir"; then
     unmerged=$(git -C "$dir" diff --name-only --diff-filter=U)
     if [[ -n $unmerged ]]; then
+      if interactive && (( ! ASSUME_YES )); then
+        resolve_conflicts_interactive "$dir" "$id" "$up"
+        return $?
+      fi
       print_conflicts "$dir" "$id" "$unmerged"
     else
       echo "omarchy-plugin-graft: could not continue the rebase for '$id'; inspect it with 'git -C $dir status'" >&2
@@ -152,6 +493,101 @@ resume_rebase() {
     return 1
   fi
   finish "$dir" "$id" "graft" "$up" "$pre_head" "$onto_sha"
+}
+
+abort_rebase() {
+  local id="$1"
+  local dir="$PLUGINS_DIR/$id"
+  local label
+  label=$(plugin_display_name "$dir" "$id")
+  if ! in_rebase "$dir"; then
+    echo "$label is not paused mid-update."
+    return 0
+  fi
+  if ! git -C "$dir" rebase --abort >/dev/null 2>&1; then
+    echo "omarchy-plugin-graft: could not cancel the update for '$id'; inspect it with 'git -C $dir status'" >&2
+    return 1
+  fi
+  echo "Cancelled update for $label and restored your previous state."
+  return 0
+}
+
+reset_to_original() {
+  local id="$1"
+  local dir="$PLUGINS_DIR/$id"
+  [[ -d $dir/.git ]] || fail "plugin '$id' is not a git checkout"
+
+  local up remote creator_url origin_url label is_fork=0
+  up=$(upstream_ref "$dir") || fail "cannot resolve an upstream ref for '$id'"
+  remote=$(remote_of_ref "$up")
+  creator_url=$(git -C "$dir" remote get-url "$remote" 2>/dev/null) ||
+    fail "cannot resolve creator remote URL for '$id'"
+  origin_url=$(git -C "$dir" remote get-url origin 2>/dev/null) || origin_url=""
+  label=$(plugin_display_name "$dir" "$id")
+  has_real_upstream "$dir" && is_fork=1
+
+  echo
+  echo "Switch $label back to the original plugin"
+  echo "  Creator repo: $creator_url"
+  if (( is_fork )); then
+    echo "  • Discards local custom changes and resets your installed copy to the creator's latest version."
+    echo "  • Switches this folder back to track the creator directly (removes the 'upstream' remote)."
+    [[ -n $origin_url ]] && echo "  • Your fork ($origin_url) is NOT deleted — your commits stay safe there."
+  else
+    echo "  • Discards local commits and uncommitted edits in $dir."
+    echo "  • Resets your installed copy to the creator's latest version."
+  fi
+  echo
+  confirm "Discard custom changes in $label and switch back to the original plugin?" || {
+    echo "Cancelled; $label was not changed."
+    return 0
+  }
+
+  if ! git -C "$dir" fetch --quiet "$remote" HEAD; then
+    echo "omarchy-plugin-graft: could not fetch original plugin from $creator_url" >&2
+    return 1
+  fi
+
+  local onto_sha pre_head branch
+  onto_sha=$(git -C "$dir" rev-parse FETCH_HEAD)
+
+  if in_rebase "$dir"; then
+    git -C "$dir" rebase --abort >/dev/null 2>&1 || true
+  fi
+  pre_head=$(git -C "$dir" rev-parse HEAD)
+  branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "HEAD")
+
+  if [[ $branch == HEAD ]]; then
+    git -C "$dir" checkout -B main "$onto_sha" >/dev/null 2>&1
+  else
+    git -C "$dir" reset --hard "$onto_sha" >/dev/null 2>&1
+  fi
+  git -C "$dir" clean -fd >/dev/null 2>&1 || true
+
+  if ! omarchy-plugin-validate "$dir"; then
+    git -C "$dir" reset --hard "$pre_head" >/dev/null 2>&1
+    echo "omarchy-plugin-graft: original version of '$id' failed validation; rolled back" >&2
+    return 1
+  fi
+
+  if (( is_fork )); then
+    git -C "$dir" remote set-url origin -- "$creator_url"
+    git -C "$dir" remote remove upstream
+    git -C "$dir" fetch --quiet origin >/dev/null 2>&1 || true
+    git -C "$dir" remote set-head origin -a >/dev/null 2>&1 || true
+    if [[ -z $(git -C "$dir" rev-parse --verify --quiet refs/remotes/origin/HEAD 2>/dev/null) ]]; then
+      git -C "$dir" update-ref refs/remotes/origin/HEAD "$onto_sha"
+    fi
+  else
+    git -C "$dir" update-ref "$up" "$onto_sha"
+  fi
+
+  GRAFTED_ANY=1
+  local head_short
+  head_short=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || true)
+  echo "Switched $label back to the original plugin (HEAD is now $head_short)."
+  echo "Future updates will be handled automatically by 'omarchy plugin update'."
+  return 0
 }
 
 graft_one() {
@@ -180,23 +616,24 @@ graft_one() {
     return 1
   fi
 
-  local pre_head onto_sha head_new head_ahead
+  local pre_head onto_sha head_new head_ahead label
   pre_head=$(git -C "$dir" rev-parse HEAD)
   onto_sha=$(git -C "$dir" rev-parse FETCH_HEAD)
   head_new=$(git -C "$dir" rev-list --count "HEAD..$onto_sha")
   head_ahead=$(git -C "$dir" rev-list --count "$onto_sha..HEAD")
+  label=$(plugin_display_name "$dir" "$id")
 
   if (( head_new == 0 )); then
     git -C "$dir" update-ref "$up" "$onto_sha"
     if (( head_ahead > 0 )); then
-      echo "$id is up to date ($head_ahead local commit$([ "$head_ahead" = 1 ] || echo s) ahead)."
+      echo "$id is up to date ($(plural "$head_ahead" "local commit" "local commits") ahead)."
     else
       echo "$id is up to date."
     fi
     return 0
   fi
 
-  echo "Upstream brings $head_new new commit(s) for $id:"
+  echo "Creator brings $(plural "$head_new" "new update" "new updates") for $label ($id):"
   git -C "$dir" log --oneline "HEAD..$onto_sha" | head -20
   (( head_new > 20 )) && echo "  ..."
   if omarchy-cmd-present delta; then
@@ -205,8 +642,8 @@ graft_one() {
     git -C "$dir" diff --stat "HEAD...$onto_sha" || true
   fi
   echo
-  confirm "Graft upstream into $id?" || {
-    echo "Skipped $id."
+  confirm "Merge creator updates with your changes in $label?" || {
+    echo "Skipped $label."
     return 0
   }
 
@@ -230,29 +667,45 @@ graft_one() {
 
 push_to_fork() {
   # Only offer after a successful graft when on a real branch and the fork is
-  # behind HEAD.
-  local dir="$1" branch ahead label
+  # behind HEAD. Refresh origin/$branch first so --force-with-lease compares
+  # against the fork's real remote tip instead of failing with "(stale info)".
+  local dir="$1" branch ahead label err
   has_real_upstream "$dir" || return 0
   in_rebase "$dir" && return 0
   branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null) || return 0
   [[ $branch != HEAD ]] || return 0
-  ahead=$(git -C "$dir" rev-list --count "refs/remotes/origin/$branch..HEAD" 2>/dev/null) || ahead=0
-  (( ahead > 0 )) || return 0
-  if (( LAST_GRAFT_REBASED )); then
-    label="rebased commit(s)"
+
+  git -C "$dir" fetch --quiet origin "$branch" 2>/dev/null || true
+
+  if git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+    ahead=$(git -C "$dir" rev-list --count "refs/remotes/origin/$branch..HEAD" 2>/dev/null) || ahead=0
+    (( ahead > 0 )) || return 0
   else
-    label="commit(s)"
+    ahead=$(git -C "$dir" rev-list --count HEAD 2>/dev/null) || ahead=1
+  fi
+
+  if (( LAST_GRAFT_REBASED )); then
+    label="$(plural "$ahead" "updated commit" "updated commits")"
+  else
+    label="$(plural "$ahead" "commit" "commits")"
   fi
   echo
-  confirm "Push $ahead $label to your fork (origin/$branch)?" || {
-    echo "Not pushed; run 'git push --force-with-lease origin HEAD:$branch' when ready."
+  confirm "Push $label to your GitHub fork (origin/$branch)?" || {
+    echo "Skipped pushing to fork. Push anytime with:"
+    echo "  git -C $dir fetch origin $branch && git -C $dir push --force-with-lease origin HEAD:$branch"
     return 0
   }
-  if ! git -C "$dir" push --force-with-lease origin "HEAD:$branch"; then
-    # The graft itself succeeded; a failed push is a warning, not a failure.
-    echo "omarchy-plugin-graft: push to fork failed; vanilla 'omarchy plugin update' will fail until you push" >&2
+  if err=$(git -C "$dir" push --quiet --force-with-lease origin "HEAD:$branch" 2>&1); then
+    echo "✓ Pushed to your GitHub fork (origin/$branch)."
     return 0
   fi
+
+  # The graft itself succeeded; a failed push is a warning, not a failure.
+  echo "Could not push to your fork (origin/$branch):" >&2
+  [[ -n $err ]] && sed 's/^/  /' <<<"$err" >&2
+  echo "Your local plugin is updated and ready; retry pushing anytime with:" >&2
+  echo "  git -C $dir fetch origin $branch && git -C $dir push --force-with-lease origin HEAD:$branch" >&2
+  return 0
 }
 
 id=""
@@ -263,6 +716,10 @@ while (( $# > 0 )); do
     ASSUME_YES=1
     shift
     ;;
+  --reset | --original)
+    RESET_MODE=1
+    shift
+    ;;
   --all)
     id="--all"
     shift
@@ -270,18 +727,19 @@ while (( $# > 0 )); do
   -h | --help)
     cat <<USAGE
 Usage: omarchy-plugin-graft [id | --all] [--yes]
+       omarchy-plugin-graft <id> --reset [--yes]
 
-Brings upstream changes into a plugin you have locally committed to:
-  - no local commits: reviews upstream diff and fast-forwards (like
+Brings creator updates into a plugin you have customized:
+  - no local changes: reviews incoming updates and fast-forwards (like
     'omarchy plugin update')
-  - local commits: rebases them onto the upstream tip, one conflict at a
-    time; resolve, git add, and re-run the same command to continue
-  - fork setup (upstream remote): after grafting, offers to push the
-    rebased commits back to your fork so 'omarchy plugin update' keeps
-    working
-Run with no id for an interactive picker, or --all to process every
-git-managed plugin. Refuses plugins with uncommitted changes: commit or
-stash first.
+  - custom commits: replays them on top of the creator's latest updates;
+    if a conflict occurs, resolve it and re-run (or cancel/switch back)
+  - fork setup (upstream remote): offers to push updated commits back to
+    your GitHub fork after merging
+  - --reset: discards custom local changes and switches the plugin back
+    to track the original creator directly (your GitHub fork is not deleted)
+
+Run with no arguments for an interactive menu.
 USAGE
     exit 0
     ;;
@@ -320,7 +778,7 @@ count_ref() {
 }
 
 # Classify one plugin: graft (has an upstream remote, paused rebase, or local
-# commits — the native updater would refuse those) or update (plain plugin:
+# commits — the native updater would refuse those) or update (unmodified plugin:
 # origin is the creator, no fork, no local commits).
 # Sets NAME_KIND ("graft"|"update") and NAME_AHEAD.
 classify() {
@@ -331,9 +789,6 @@ classify() {
     return 0
   fi
   if has_real_upstream "$dir"; then
-    # Fork declaration exists: always a graft candidate, even when its
-    # tracking refs were never fetched (wizard-added, fetch failed) —
-    # the fetch in the chooser reveals what's actually waiting.
     NAME_KIND=graft
     if rref=$(count_ref "$dir"); then
       NAME_AHEAD=$(git -C "$dir" rev-list --count "${rref}..HEAD" 2>/dev/null || echo 0)
@@ -361,8 +816,36 @@ is_dirty() {
     && [[ -z $(git -C "$dir" status --porcelain 2>/dev/null) ]])
 }
 
+# Build disambiguated display labels for all discovered plugin IDs.
+declare -A DISPLAY_LABELS=()
+build_display_labels() {
+  local -A raw_names=()
+  local -A name_counts=()
+  local pid dname
+  for pid in "$@"; do
+    dname=$(plugin_display_name "$PLUGINS_DIR/$pid" "$pid")
+    raw_names[$pid]="$dname"
+    name_counts[$dname]=$(( ${name_counts[$dname]:-0} + 1 ))
+  done
+  for pid in "$@"; do
+    dname=${raw_names[$pid]}
+    if (( ${name_counts[$dname]} > 1 )) && [[ $dname != "$pid" ]]; then
+      DISPLAY_LABELS[$pid]="$dname ($pid)"
+    else
+      DISPLAY_LABELS[$pid]="$dname"
+    fi
+  done
+}
+
 if [[ -n $id ]]; then
-  if [[ $id == --all ]]; then
+  if (( RESET_MODE )); then
+    [[ $id != --all ]] || fail "--reset requires a specific plugin id, not --all"
+    valid_plugin_id "$id" || fail "invalid plugin id '$id'"
+    [[ -d $PLUGINS_DIR/$id ]] || fail "plugin '$id' is not installed"
+    [[ -d $PLUGINS_DIR/$id/.git ]] || fail "plugin '$id' is not a git checkout"
+    targets=("$id")
+    target_actions=(reset)
+  elif [[ $id == --all ]]; then
     for dir in "$PLUGINS_DIR"/*/; do
       is_managed_plugin_dir "$dir" || continue
       name=$(basename "${dir%/}")
@@ -383,36 +866,51 @@ if [[ -n $id ]]; then
     fi
   fi
 else
-  # Interactive chooser: graft candidates only. Plain plugins (origin is the
-  # creator, no local commits) are the native 'omarchy plugin update' territory
-  # — they appear as a single separated entry, not mixed into the graft list.
-  # Paused rebases are always listed; graft candidates are listed when a fetch
-  # shows new upstream commits (or upstream is unreachable). Dirty plugins with
-  # nothing incoming are called out so clicking a lit badge never dead-ends.
-  choices=()
-  actions=() # parallel to choices: graft
-  names=()
-  aheads=()
+  (( ! RESET_MODE )) || fail "--reset requires a plugin id"
+
+  # Collect every git-managed plugin and its status.
+  all_seen_ids=()
+  graft_ids=()
+  graft_states=()   # paused | incoming | dirty | unreachable
+  graft_incoming=()
+  graft_ahead=()
+  graft_dirty=()
+  check_names=()
+  check_aheads=()
   plain_pending=()
-  dirty_only=()
+
   for dir in "$PLUGINS_DIR"/*/; do
     is_managed_plugin_dir "$dir" || continue
     name=$(basename "${dir%/}")
+    all_seen_ids+=("$name")
     if in_rebase "$dir"; then
-      choices+=("$name (graft paused mid-rebase — resume)")
-      actions+=(graft)
+      graft_ids+=("$name")
+      graft_states+=(paused)
+      graft_incoming+=(0)
+      graft_ahead+=(0)
+      graft_dirty+=(0)
       continue
     fi
     classify "$name" || {
-      is_dirty "$dir" && dirty_only+=("$name")
+      if is_dirty "$dir"; then
+        graft_ids+=("$name")
+        graft_states+=(dirty)
+        graft_incoming+=(0)
+        graft_ahead+=(0)
+        graft_dirty+=(1)
+      fi
       continue
     }
     if [[ $NAME_KIND == graft ]]; then
-      names+=("$name")
-      aheads+=("$NAME_AHEAD")
+      check_names+=("$name")
+      check_aheads+=("$NAME_AHEAD")
     else
       if is_dirty "$dir"; then
-        dirty_only+=("$name")
+        graft_ids+=("$name")
+        graft_states+=(dirty)
+        graft_incoming+=(0)
+        graft_ahead+=(0)
+        graft_dirty+=(1)
       elif git -C "$dir" fetch --quiet origin HEAD; then
         incoming=$(git -C "$dir" rev-list --count HEAD..FETCH_HEAD 2>/dev/null || echo 0)
         if (( incoming > 0 )); then
@@ -422,93 +920,293 @@ else
     fi
   done
 
-  if (( ${#names[@]} > 0 )); then
-    echo "Checking ${#names[@]} plugin$([ ${#names[@]} = 1 ] || echo s) with local commits for upstream changes..."
-    for i in "${!names[@]}"; do
-      name=${names[$i]}
-      ahead=${aheads[$i]}
+  if (( ${#check_names[@]} > 0 )); then
+    echo "Checking $(plural "${#check_names[@]}" "customized plugin" "customized plugins") for creator updates..."
+    for i in "${!check_names[@]}"; do
+      name=${check_names[$i]}
+      ahead=${check_aheads[$i]}
       dir="$PLUGINS_DIR/$name"
       remote=$(remote_of_ref "$(upstream_ref "$dir")")
-      dirty_suffix=""
-      is_dirty "$dir" && dirty_suffix="; uncommitted changes"
+      dirty_flag=0
+      is_dirty "$dir" && dirty_flag=1
       if ! git -C "$dir" fetch --quiet "$remote" HEAD; then
-        choices+=("$name ($ahead local commit$([ "$ahead" = 1 ] || echo s); upstream unreachable$dirty_suffix)")
-        actions+=(graft)
+        graft_ids+=("$name")
+        graft_states+=(unreachable)
+        graft_incoming+=(0)
+        graft_ahead+=("$ahead")
+        graft_dirty+=("$dirty_flag")
         continue
       fi
       incoming=$(git -C "$dir" rev-list --count HEAD..FETCH_HEAD 2>/dev/null || echo 0)
       if (( incoming > 0 )); then
-        choices+=("$name ($incoming upstream commit$([ "$incoming" = 1 ] || echo s) waiting; $ahead local$dirty_suffix)")
-        actions+=(graft)
-      elif [[ -n $dirty_suffix ]]; then
-        dirty_only+=("$name")
+        graft_ids+=("$name")
+        graft_states+=(incoming)
+        graft_incoming+=("$incoming")
+        graft_ahead+=("$ahead")
+        graft_dirty+=("$dirty_flag")
+      elif (( dirty_flag )); then
+        graft_ids+=("$name")
+        graft_states+=(dirty)
+        graft_incoming+=(0)
+        graft_ahead+=("$ahead")
+        graft_dirty+=(1)
       fi
     done
   fi
 
-  if (( ${#dirty_only[@]} > 0 )); then
-    echo "Uncommitted changes (commit or stash in ~/.config/omarchy/plugins/<id>): ${dirty_only[*]}"
+  if (( ${#all_seen_ids[@]} > 0 )); then
+    build_display_labels "${all_seen_ids[@]}"
   fi
 
-  if (( ${#choices[@]} == 0 && ${#plain_pending[@]} == 0 )); then
-    if (( ${#dirty_only[@]} == 0 )); then
-      echo "No upstream changes waiting."
-    fi
+  if (( ${#graft_ids[@]} == 0 && ${#plain_pending[@]} == 0 )); then
+    echo "All plugins are up to date — no creator updates waiting."
     missing=0
     for dir in "$PLUGINS_DIR"/*/; do
       is_managed_plugin_dir "$dir" || continue
       has_real_upstream "$dir" || missing=$((missing + 1))
     done
     if (( missing > 0 )); then
-      echo "$missing installed plugin$([ "$missing" = 1 ] || echo s) with no fork setup — if you keep local changes in any of them, run 'omarchy-plugin-fork'."
+      echo "$(plural "$missing" "installed plugin has" "installed plugins have") no fork linked — to customize a plugin and keep getting updates, run 'omarchy-plugin-fork'."
     fi
     exit 0
   fi
-  (( ${#choices[@]} == 0 )) && echo "No plugins need grafting — plain updates are listed below."
-  interactive || fail "pass a plugin id, or run this interactively"
-  menu=("${choices[@]}")
-  if (( ${#plain_pending[@]} > 0 )); then
-    menu+=("── Update ${#plain_pending[@]} plain plugin$([ ${#plain_pending[@]} = 1 ] || echo s) with 'omarchy plugin update' ──")
-  fi
-  menu+=("── Set up fork upstreams…")
-  if (( ${#choices[@]} > 0 )); then
-    menu+=("ALL of the above")
-  fi
-  choice=$(printf '%s\n' "${menu[@]}" | gum choose --header "Graft which plugin?") || exit 130
-  if [[ $choice == "── Set up fork upstreams…" ]]; then
-    exec "$(fork_cmd)"
-  elif [[ $choice == "── Update "* ]]; then
-    targets=("${plain_pending[@]}")
-    target_actions=()
-    for _ in "${plain_pending[@]}"; do target_actions+=(update); done
-  elif [[ $choice == "ALL of the above" ]]; then
-    targets=()
-    target_actions=()
-    for i in "${!choices[@]}"; do
-      targets+=("${choices[$i]% (*}")
-      target_actions+=("${actions[$i]}")
+
+  # Non-interactive invocation without an explicit id: report any dirty-only
+  # plugins clearly and fail cleanly when interaction is required.
+  if ! interactive; then
+    dirty_list=()
+    for i in "${!graft_ids[@]}"; do
+      [[ ${graft_states[$i]} == dirty ]] && dirty_list+=("${graft_ids[$i]}")
     done
-  else
-    for i in "${!choices[@]}"; do
-      if [[ ${choices[$i]} == "$choice" ]]; then
-        targets=("${choices[$i]% (*}")
-        target_actions=("${actions[$i]}")
+    if (( ${#dirty_list[@]} > 0 && ${#dirty_list[@]} == ${#graft_ids[@]} && ${#plain_pending[@]} == 0 )); then
+      echo "Uncommitted changes (commit, stash, or run 'omarchy-plugin-graft <id> --reset'): ${dirty_list[*]}"
+      exit 0
+    fi
+    fail "pass a plugin id, or run this interactively"
+  fi
+
+  # Interactive menu loop: allows "← Back" from the per-plugin action menu.
+  while :; do
+    echo
+    echo "Plugin Updates"
+    echo "--------------"
+    runnable_ids=()
+    menu=()
+    menu_kinds=() # plugin | all_custom | plain | fork | done
+    menu_refs=()  # index into graft_ids for plugin entries
+
+    for i in "${!graft_ids[@]}"; do
+      pid=${graft_ids[$i]}
+      st=${graft_states[$i]}
+      inc=${graft_incoming[$i]}
+      ah=${graft_ahead[$i]}
+      df=${graft_dirty[$i]}
+      lbl=${DISPLAY_LABELS[$pid]}
+
+      case "$st" in
+      paused)
+        detail="paused mid-update — resolve or cancel"
+        runnable_ids+=("$pid")
+        ;;
+      unreachable)
+        detail="creator repo unreachable"
+        (( ah > 0 )) && detail+=" ($(plural "$ah" "custom change" "custom changes"))"
+        runnable_ids+=("$pid")
+        ;;
+      incoming)
+        detail="$(plural "$inc" "creator update" "creator updates")"
+        if (( df )); then
+          detail+=" · uncommitted edits"
+        elif (( ah > 0 )); then
+          detail+=" · $(plural "$ah" "custom change" "custom changes")"
+        fi
+        (( ! df )) && runnable_ids+=("$pid")
+        ;;
+      dirty)
+        detail="uncommitted local edits"
+        ;;
+      esac
+
+      echo "  • $lbl — $detail"
+      menu+=("$lbl — $detail")
+      menu_kinds+=(plugin)
+      menu_refs+=("$i")
+    done
+
+    if (( ${#runnable_ids[@]} >= 2 )); then
+      menu+=("Update all ${#runnable_ids[@]} customized plugins")
+      menu_kinds+=(all_custom)
+      menu_refs+=("")
+    fi
+
+    if (( ${#plain_pending[@]} > 0 )); then
+      plain_names=""
+      for pid in "${plain_pending[@]}"; do
+        plain_names="${plain_names:+$plain_names, }${DISPLAY_LABELS[$pid]}"
+      done
+      echo "  • $(plural "${#plain_pending[@]}" "unmodified plugin" "unmodified plugins") ready to update: $plain_names"
+      menu+=("Update $(plural "${#plain_pending[@]}" "unmodified plugin" "unmodified plugins")")
+      menu_kinds+=(plain)
+      menu_refs+=("")
+    fi
+
+    menu+=("Manage forks & custom plugins…")
+    menu_kinds+=(fork)
+    menu_refs+=("")
+
+    menu+=("Done")
+    menu_kinds+=(done)
+    menu_refs+=("")
+
+    echo
+    choice=$(printf '%s\n' "${menu[@]}" | gum choose --header "What would you like to do?") || exit 130
+
+    chosen_kind=""
+    chosen_ref=""
+    for i in "${!menu[@]}"; do
+      if [[ ${menu[$i]} == "$choice" ]]; then
+        chosen_kind=${menu_kinds[$i]}
+        chosen_ref=${menu_refs[$i]}
         break
       fi
     done
-  fi
+
+    case "$chosen_kind" in
+    done | "")
+      exit 0
+      ;;
+    fork)
+      exec "$(fork_cmd)"
+      ;;
+    plain)
+      targets=("${plain_pending[@]}")
+      target_actions=()
+      for _ in "${plain_pending[@]}"; do target_actions+=(update); done
+      break
+      ;;
+    all_custom)
+      targets=("${runnable_ids[@]}")
+      target_actions=()
+      for _ in "${runnable_ids[@]}"; do target_actions+=(graft); done
+      break
+      ;;
+    plugin)
+      pid=${graft_ids[$chosen_ref]}
+      st=${graft_states[$chosen_ref]}
+      inc=${graft_incoming[$chosen_ref]}
+      ah=${graft_ahead[$chosen_ref]}
+      df=${graft_dirty[$chosen_ref]}
+      lbl=${DISPLAY_LABELS[$pid]}
+      dir="$PLUGINS_DIR/$pid"
+
+      # Per-plugin action submenu so users can merge updates, resume/cancel a
+      # conflict, inspect edits, or switch cleanly back to the original plugin.
+      go_back=0
+      while :; do
+        echo
+        if [[ $lbl != "$pid" ]]; then
+          echo "$lbl ($pid)"
+        else
+          echo "$lbl"
+        fi
+        sub_menu=()
+        sub_actions=()
+        case "$st" in
+        incoming)
+          if (( df )); then
+            echo "  $(plural "$inc" "creator update" "creator updates") available · has uncommitted local edits"
+            sub_menu+=("View uncommitted changes (git status)")
+            sub_actions+=(status)
+          else
+            if (( ah > 0 )); then
+              echo "  $(plural "$inc" "creator update" "creator updates") available · $(plural "$ah" "custom change" "custom changes")"
+              sub_menu+=("Keep my changes & apply $(plural "$inc" "creator update" "creator updates")")
+            else
+              echo "  $(plural "$inc" "creator update" "creator updates") available"
+              sub_menu+=("Apply $(plural "$inc" "creator update" "creator updates")")
+            fi
+            sub_actions+=(graft)
+          fi
+          sub_menu+=("Switch back to original plugin (discard my changes)")
+          sub_actions+=(reset)
+          ;;
+        paused)
+          echo "  Paused mid-update — conflicts need attention"
+          sub_menu+=("Resume update (after resolving conflicts)")
+          sub_actions+=(graft)
+          sub_menu+=("Cancel update & restore previous state")
+          sub_actions+=(abort)
+          sub_menu+=("Switch back to original plugin (discard my changes)")
+          sub_actions+=(reset)
+          ;;
+        dirty)
+          echo "  Has uncommitted local edits in $dir"
+          sub_menu+=("View uncommitted changes (git status)")
+          sub_actions+=(status)
+          sub_menu+=("Switch back to original plugin (discard my changes)")
+          sub_actions+=(reset)
+          ;;
+        unreachable)
+          echo "  Could not reach the creator repository"
+          sub_menu+=("Retry checking & applying updates")
+          sub_actions+=(graft)
+          ;;
+        esac
+        sub_menu+=("← Back")
+        sub_actions+=(back)
+
+        sub_choice=$(printf '%s\n' "${sub_menu[@]}" | gum choose --header "Choose an action for $lbl:") || exit 130
+        sel_action=""
+        for j in "${!sub_menu[@]}"; do
+          if [[ ${sub_menu[$j]} == "$sub_choice" ]]; then
+            sel_action=${sub_actions[$j]}
+            break
+          fi
+        done
+
+        case "$sel_action" in
+        back | "")
+          go_back=1
+          break
+          ;;
+        status)
+          echo
+          echo "Directory: $dir"
+          git -C "$dir" status -sb || true
+          echo "(Commit or stash these changes to keep them, or choose 'Switch back to original plugin' to discard them.)"
+          ;;
+        graft | reset | abort)
+          targets=("$pid")
+          target_actions=("$sel_action")
+          break
+          ;;
+        esac
+      done
+      (( go_back )) && continue
+      break
+      ;;
+    esac
+  done
 fi
 
 rc=0
 for i in "${!targets[@]}"; do
   t=${targets[i]}
-  if [[ ${target_actions[i]} == update ]]; then
+  case "${target_actions[i]}" in
+  update)
     if (( ASSUME_YES )); then
       omarchy-plugin-update "$t" --yes || rc=1
     else
       omarchy-plugin-update "$t" || rc=1
     fi
-  else
+    ;;
+  reset)
+    reset_to_original "$t" || rc=1
+    ;;
+  abort)
+    abort_rebase "$t" || rc=1
+    ;;
+  *)
     if graft_one "$t"; then
       if (( LAST_GRAFT_CHANGED )); then
         push_to_fork "$PLUGINS_DIR/$t" || rc=1
@@ -516,7 +1214,8 @@ for i in "${!targets[@]}"; do
     else
       rc=1
     fi
-  fi
+    ;;
+  esac
 done
 
 if (( GRAFTED_ANY )); then

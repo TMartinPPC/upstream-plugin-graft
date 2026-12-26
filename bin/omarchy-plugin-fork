@@ -7,11 +7,11 @@
 # Two modes:
 #
 #   omarchy-plugin-fork            (no id) setup wizard. Surveys every
-#       git-managed plugin and classifies it: already has a real upstream
+#       git-managed plugin and classifies it: already tracking a real creator
 #       remote, has a broken self-pointing upstream remote, or origin is a
 #       GitHub fork whose parent is auto-detected via the GitHub API (no
-#       typing needed), or is a plain plugin you can fork on GitHub or give
-#       an upstream URL manually.
+#       typing needed), or is an unmodified plugin you can fork on GitHub or
+#       link to a creator URL manually.
 #
 #   omarchy-plugin-fork <id>       escape hatch. Forks the plugin's origin
 #       repo on GitHub (gh repo fork --remote), which renames origin to
@@ -103,14 +103,16 @@ add_upstream() {
       fail "could not add upstream remote for '$id'"
   fi
 
+  local label
+  label=$(plugin_display_name "$dir" "$id")
   if git -C "$dir" fetch --quiet upstream 2>/dev/null; then
     git -C "$dir" remote set-head upstream -a >/dev/null 2>&1 || true
-    echo "Added upstream $url for $id (fetched)."
+    echo "Linked $label to creator repo $url."
   else
-    echo "Added upstream $url for $id (fetch failed; graft will retry on next run)." >&2
+    echo "Linked $label to creator repo $url (could not fetch right now; will retry on next check)." >&2
   fi
   refresh_graft_widget
-  echo "'omarchy-plugin-graft $id' now syncs against this upstream."
+  echo "'omarchy-plugin-graft $id' will now track updates from this creator."
 }
 
 # ---- Mode 2: fork an existing plugin (escape hatch) ------------------------
@@ -125,18 +127,19 @@ fork_one() {
   command -v gh >/dev/null 2>&1 ||
     fail "gh is required to fork; install it and run 'gh auth login' first"
 
-  local origin_url
+  local origin_url label
   origin_url=$(git -C "$dir" remote get-url origin 2>/dev/null) ||
     fail "'$id' has no origin remote"
   github_repo_of_url "$origin_url" >/dev/null ||
     fail "'$id' origin ($origin_url) is not a GitHub repository; fork it manually and add an 'upstream' remote"
+  label=$(plugin_display_name "$dir" "$id")
 
   # Remove any stale self-pointing upstream so gh can rename origin -> upstream.
   if git -C "$dir" remote get-url upstream >/dev/null 2>&1; then
     git -C "$dir" remote remove upstream
   fi
 
-  echo "Forking $origin_url ..."
+  echo "Forking $label ($origin_url) to your GitHub account..."
   # gh repo fork --remote, run inside the plugin dir, creates the fork on
   # GitHub and rewires remotes in one step: origin -> upstream, fork -> origin.
   (cd "$dir" && gh repo fork --remote) ||
@@ -144,11 +147,11 @@ fork_one() {
 
   git -C "$dir" remote set-head upstream -a >/dev/null 2>&1 || true
 
-  echo "Remotes now:"
+  echo "Remotes configured:"
   git -C "$dir" remote -v
 
   echo
-  if confirm "Push your local commits to the fork now?"; then
+  if confirm "Push your local commits to your GitHub fork now?"; then
     git -C "$dir" push -u origin HEAD ||
       fail "push to the fork failed; run 'git push -u origin HEAD' in $dir"
   else
@@ -157,7 +160,7 @@ fork_one() {
 
   refresh_graft_widget
   echo
-  echo "Done. 'omarchy plugin update' now follows your fork; graft upstream changes with 'omarchy-plugin-graft $id'."
+  echo "Done. You can now edit $label freely and pull creator updates with 'omarchy-plugin-graft'."
 }
 
 # ---- Mode 1: first-launch setup wizard -------------------------------------
@@ -172,38 +175,37 @@ wizard() {
 
   [[ -d $PLUGINS_DIR ]] || fail "no plugins installed at $PLUGINS_DIR"
 
-  echo "Plugin upstream review"
-  echo "----------------------"
-  echo "graft finds each plugin's original creator through a git remote"
-  echo "named 'upstream'. Plugins forked on GitHub and cloned without it"
-  echo "are invisible to graft. This wizard finds and fixes those, and lets"
-  echo "you fork a third-party plugin on GitHub so you can make it your own."
-  (( has_gh )) || echo "(gh is not authenticated, so GitHub fork detection and forking are off;"
-  (( has_gh )) || echo " you can still enter upstream URLs manually, or 'gh auth login' first.)"
+  echo "Manage plugin forks & custom plugins"
+  echo "------------------------------------"
+  echo "Link a forked plugin to its original creator so you keep getting their"
+  echo "updates, or fork any installed GitHub plugin to make it your own."
+  (( has_gh )) || echo "(gh is not signed in — GitHub auto-detection and one-click forking are off;"
+  (( has_gh )) || echo " run 'gh auth login' to enable them, or enter creator URLs manually.)"
   echo
 
-  # Each entry is "id\x1fkind\x1ftarget\x1fdisplay":
-  #   info   - already has a real upstream remote
-  #   self   - upstream remote exists but points to the same repo as origin
+  # Each entry is "id\x1flabel\x1fkind\x1ftarget\x1fdisplay":
+  #   info   - already tracking a real creator repo
+  #   self   - upstream remote points to the same repo as origin
   #   auto   - GitHub API detected origin is a fork of target
-  #   github - plain GitHub plugin (can fork via gh OR enter upstream manually)
-  #   manual - non-GitHub or gh unauthenticated (enter upstream manually)
+  #   github - unmodified GitHub plugin (can fork via gh OR link creator URL)
+  #   manual - non-GitHub or gh unauthenticated (enter creator URL manually)
   local -a entries=()
-  local dir id origin_url repo info forked target
+  local dir id label origin_url repo info forked target
 
   for dir in "$PLUGINS_DIR"/*/; do
     is_managed_plugin_dir "$dir" || continue
     id=$(basename "${dir%/}")
+    label=$(plugin_display_name "$dir" "$id")
     origin_url=$(git -C "$dir" remote get-url origin 2>/dev/null) || origin_url=""
 
     if has_real_upstream "$dir"; then
       target=$(git -C "$dir" remote get-url upstream 2>/dev/null)
-      entries+=("$(printf '%s\x1finfo\x1f%s\x1f✓ upstream set: %s' "$id" "$target" "$target")")
+      entries+=("$(printf '%s\x1f%s\x1finfo\x1f%s\x1f✓ tracking creator: %s' "$id" "$label" "$target" "$target")")
       continue
     fi
 
     if target=$(git -C "$dir" remote get-url upstream 2>/dev/null); then
-      entries+=("$(printf '%s\x1fself\x1f%s\x1f⚠ upstream points to origin (%s) — fix or remove' "$id" "$target" "$target")")
+      entries+=("$(printf '%s\x1f%s\x1fself\x1f%s\x1f⚠ upstream points to origin (%s) — fix or remove' "$id" "$label" "$target" "$target")")
       continue
     fi
 
@@ -212,16 +214,16 @@ wizard() {
         forked=${info%%$'\t'*}
         target=${info#*$'\t'}
         if [[ $forked == 1 && -n $target ]]; then
-          entries+=("$(printf '%s\x1fauto\x1f%s\x1f⚡ GitHub says %s is a fork of %s — fix it here' \
-            "$id" "$target" "$repo" "$target")")
+          entries+=("$(printf '%s\x1f%s\x1fauto\x1f%s\x1f⚡ Fork of %s detected — link to creator' \
+            "$id" "$label" "$target" "$target")")
           continue
         fi
       fi
-      entries+=("$(printf '%s\x1fgithub\x1f%s\x1f· plain GitHub clone — fork it or enter an upstream URL' "$id" "$repo")")
+      entries+=("$(printf '%s\x1f%s\x1fgithub\x1f%s\x1f· unmodified GitHub plugin — fork to customize or link creator' "$id" "$label" "$repo")")
       continue
     fi
 
-    entries+=("$(printf '%s\x1fmanual\x1f\x1f· no upstream remote — enter the creator URL manually' "$id")")
+    entries+=("$(printf '%s\x1f%s\x1fmanual\x1f\x1f· no creator linked — enter original repo URL' "$id" "$label")")
   done
 
   if (( ${#entries[@]} == 0 )); then
@@ -232,76 +234,88 @@ wizard() {
   while :; do
     echo
     local -a menu=()
+    local -a menu_idx=()
     local i
     for i in "${!entries[@]}"; do
-      IFS=$'\x1f' read -r id kind target display <<<"${entries[$i]}"
-      menu+=("$i: $id — $display")
+      IFS=$'\x1f' read -r id label kind target display <<<"${entries[$i]}"
+      if [[ $label != "$id" ]]; then
+        menu+=("$label ($id) — $display")
+      else
+        menu+=("$id — $display")
+      fi
+      menu_idx+=("$i")
     done
-    menu+=("── Done, exit the wizard")
+    menu+=("Done")
+    menu_idx+=("-1")
 
     local choice idx=-1
-    choice=$(printf '%s\n' "${menu[@]}" | gum choose --header "Which plugin needs an upstream?") || return 0
-    [[ $choice == "── Done, exit the wizard" ]] && return 0
-    idx=${choice%%:*}
+    choice=$(printf '%s\n' "${menu[@]}" | gum choose --header "Which plugin would you like to manage?") || return 0
+    for i in "${!menu[@]}"; do
+      if [[ ${menu[$i]} == "$choice" ]]; then
+        idx=${menu_idx[$i]}
+        break
+      fi
+    done
+    (( idx >= 0 )) || return 0
 
-    IFS=$'\x1f' read -r id kind target display <<<"${entries[$idx]}"
+    IFS=$'\x1f' read -r id label kind target display <<<"${entries[$idx]}"
     case "$kind" in
     info)
-      echo "Nothing to do for $id."
+      echo "$label is already tracking its creator ($target)."
       ;;
     self)
       local self_action
       self_action=$(printf '%s\n' \
-        "Remove the self-pointing upstream remote" \
-        "Replace it with a different upstream URL" \
-        "Cancel" | gum choose --header "Fix upstream remote for $id") || continue
+        "Remove the duplicate upstream remote" \
+        "Replace it with the original creator's URL" \
+        "← Back" | gum choose --header "Fix creator link for $label:") || continue
       case "$self_action" in
       "Remove"*)
         git -C "$PLUGINS_DIR/$id" remote remove upstream
-        echo "Removed self-pointing upstream remote from $id."
+        echo "Removed duplicate upstream remote from $label."
         refresh_graft_widget
-        entries[$idx]="$(printf '%s\x1fmanual\x1f\x1f· no upstream remote — enter the creator URL manually' "$id")"
+        entries[$idx]="$(printf '%s\x1f%s\x1fmanual\x1f\x1f· no creator linked — enter original repo URL' "$id" "$label")"
         ;;
       "Replace"*)
         local url
-        url=$(gum input --placeholder "https://github.com/creator/plugin-repo" --header "Upstream URL for $id") || true
+        url=$(gum input --placeholder "https://github.com/creator/plugin-repo" --header "Original creator URL for $label") || true
         [[ -n ${url:-} ]] || continue
-        if confirm "Set upstream remote '$url' for $id?"; then
+        if confirm "Link $label to creator repo '$url'?"; then
           if add_upstream "$PLUGINS_DIR/$id" "$id" "$url"; then
-            entries[$idx]="$(printf '%s\x1finfo\x1f%s\x1f✓ upstream set: %s' "$id" "$url" "$url")"
+            entries[$idx]="$(printf '%s\x1f%s\x1finfo\x1f%s\x1f✓ tracking creator: %s' "$id" "$label" "$url" "$url")"
           fi
         fi
         ;;
       esac
       ;;
     auto)
-      if confirm "Add upstream remote 'https://github.com/$target.git' for $id?"; then
+      if confirm "Link $label to original creator 'https://github.com/$target.git'?"; then
         if add_upstream "$PLUGINS_DIR/$id" "$id" "https://github.com/$target.git"; then
-          entries[$idx]="$(printf '%s\x1finfo\x1f%s\x1f✓ upstream set: https://github.com/%s.git' "$id" "$target" "$target")"
+          entries[$idx]="$(printf '%s\x1f%s\x1finfo\x1f%s\x1f✓ tracking creator: https://github.com/%s.git' "$id" "$label" "$target" "$target")"
         fi
       fi
       ;;
     github)
       local gh_action
       gh_action=$(printf '%s\n' \
-        "Fork $target to your GitHub account (gh repo fork)" \
-        "Enter an upstream URL manually" \
-        "Cancel" | gum choose --header "Set up $id") || continue
+        "Fork $target to your GitHub account (make it yours)" \
+        "Link an existing original creator URL manually" \
+        "← Back" | gum choose --header "Set up $label:") || continue
       case "$gh_action" in
       "Fork "*)
         if fork_one "$id"; then
           local new_up
           new_up=$(git -C "$PLUGINS_DIR/$id" remote get-url upstream 2>/dev/null || echo "$target")
-          entries[$idx]="$(printf '%s\x1finfo\x1f%s\x1f✓ upstream set: %s' "$id" "$new_up" "$new_up")"
+          entries[$idx]="$(printf '%s\x1f%s\x1finfo\x1f%s\x1f✓ tracking creator: %s' "$id" "$label" "$new_up" "$new_up")"
         fi
         ;;
-      "Enter "*)
+      "Link "*)
         local url
-        url=$(gum input --placeholder "https://github.com/creator/plugin-repo" --header "Upstream URL for $id") || true
+        url=$(gum input --placeholder "https://github.com/creator/plugin-repo" --header "Original creator URL for $label") || true
         [[ -n ${url:-} ]] || continue
-        if confirm "Add upstream remote '$url' for $id?"; then
+        if confirm "Link $label to creator repo '$url'?"; then
           if add_upstream "$PLUGINS_DIR/$id" "$id" "$url"; then
-            entries[$idx]="$(printf '%s\x1finfo\x1f%s\x1f✓ upstream set: %s' "$id" "$url" "$url")"
+            entries[$idx]="$(printf '%s\x1f%s\x1finfo\x1f%s\x1f✓ tracking creator: %s' "$id" "$label" "$url" "$url")"
           fi
         fi
         ;;
@@ -309,11 +323,11 @@ wizard() {
       ;;
     manual)
       local url
-      url=$(gum input --placeholder "https://github.com/creator/plugin-repo" --header "Upstream URL for $id") || true
+      url=$(gum input --placeholder "https://github.com/creator/plugin-repo" --header "Original creator URL for $label") || true
       [[ -n ${url:-} ]] || continue
-      if confirm "Add upstream remote '$url' for $id?"; then
+      if confirm "Link $label to creator repo '$url'?"; then
         if add_upstream "$PLUGINS_DIR/$id" "$id" "$url"; then
-          entries[$idx]="$(printf '%s\x1finfo\x1f%s\x1f✓ upstream set: %s' "$id" "$url" "$url")"
+          entries[$idx]="$(printf '%s\x1f%s\x1finfo\x1f%s\x1f✓ tracking creator: %s' "$id" "$label" "$url" "$url")"
         fi
       fi
       ;;
@@ -331,13 +345,13 @@ while (( $# > 0 )); do
     ;;
   -h | --help)
     cat <<USAGE
-Usage: omarchy-plugin-fork            review fork/upstream setup for all plugins
+Usage: omarchy-plugin-fork            manage plugin forks and creator links
        omarchy-plugin-fork <id> [--yes]
 
 With no id: an interactive wizard that surveys every git-managed plugin and
-helps you declare where each one's original creator lives (or fork a plain
-GitHub plugin onto your account). Forks made on GitHub are detected
-automatically via the GitHub API; anything else asks for a URL.
+helps you link forked plugins to their original creator (or fork a GitHub
+plugin onto your account so you can customize it freely). GitHub forks are
+detected automatically via the GitHub API; anything else asks for a URL.
 
 With an id: forks the plugin's origin repo to your GitHub account, renames
 origin to upstream, points origin at your fork, and offers to push your local

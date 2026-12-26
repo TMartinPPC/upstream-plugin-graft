@@ -32,21 +32,23 @@ after graft: A---B---E---F (upstream 1.4)
     `--fetch` it is purely local and sees upstream tips only as of the last
     graft; `--fetch` refreshes each graft-relevant plugin's tip first (what
     the bar widget uses, so "nothing waiting" is trustworthy).
-  - `omarchy-plugin-graft [id | --all] [--yes]` — fetch the creator's
+  - `omarchy-plugin-graft [id | --all] [--reset] [--yes]` — fetch the creator's
     default-branch tip, review what's incoming, then:
     - no local commits? behaves exactly like `omarchy plugin update`
       (review + confirm + `--ff-only`)
     - local commits? rebases them onto the upstream tip; a conflict pauses
-      the rebase — resolve, `git add`, and re-run the same command to continue
+      the rebase — resolve, `git add`, and re-run to continue (or cancel /
+      switch back to the original plugin from the menu)
     - fork setups (`upstream` remote, see below): offers to force-with-lease
       push replayed commits back to your fork after grafting
+    - `--reset`: discards local custom changes and switches the plugin back
+      to track the original creator directly (your GitHub fork is not deleted)
     - reloads plugins in the running Omarchy shell (`omarchy-shell -q shell reloadPlugins`)
-      once any graft lands and refreshes the bar badge via `ShellIpc`
-    - run with no id for an interactive picker that lists paused rebases and
-      graft candidates (plugins with local commits and incoming upstream work)
-      plus two separated actions: one entry that runs the native
-      `omarchy plugin update` for every plain plugin with pending updates,
-      and a shortcut into the fork setup wizard
+      once any update lands and refreshes the bar badge via `ShellIpc`
+    - run with no id for a plain-English interactive menu grouped by
+      customized plugins (with per-plugin actions to merge creator updates,
+      resume/cancel a paused conflict, view uncommitted edits, or switch back
+      to the original plugin), unmodified plugin updates, and fork management
   - `omarchy-plugin-fork [id] [--yes]` — setup wizard (no id) or one-shot
     GitHub fork (`<id>`): `gh repo fork --remote` forks the origin, renames
     `origin` → `upstream`, points `origin` at your fork, and offers to push
@@ -121,18 +123,33 @@ omarchy bar put io.github.tmartinppc.plugin-graft --section right
 Requires: Omarchy 4.6+, git, jq, gum (all ship with Omarchy), and `gh` for
 GitHub fork auto-detection and `omarchy-plugin-fork <id>`.
 
-## The rebase pause-on-conflict loop
+## Handling update conflicts
 
-Graft never force-resets anything. When a rebase hits a conflict it stops
-and tells you which files are unresolved; you finish it in the plugin
-directory (`git -C ~/.config/omarchy/plugins/<id> status`) and re-run:
+Graft never force-resets anything without asking. When an update conflicts
+with your custom changes in an interactive session, it pauses right in the
+same window and lets you choose how to resolve it:
 
-```sh
-omarchy-plugin-graft bjarneo.workspace-layout   # resumes the paused rebase
-```
+- **Ask default coding agent to review & resolve** — launches your configured
+  Omarchy default agent (`omarchy-agent --inline --pick --prompt ...`) right
+  inside the plugin folder with full context of the conflict and remaining
+  custom commits so it can explain what changed on both sides, recommend the
+  best path forward, and resolve on your go-ahead
+- **Open in editor** — opens the conflicted file(s) in `$EDITOR`, verifies
+  conflict markers are gone, auto-stages, and continues automatically
+- **Keep my version** or **Use creator's version** — resolves without needing
+  to remember git rebase's flipped `--ours`/`--theirs` flags (and skips
+  commits fully superseded by upstream)
+- **Open a shell in the plugin folder** — drop straight into the folder to
+  resolve manually (or with an AI coding agent), then type `exit` to return
+- **Cancel update & restore previous state** (`git rebase --abort`)
+- **Switch back to original plugin** (discards local changes and tracks the
+  creator directly; your GitHub fork is not deleted)
+- **Leave paused for later** — click the bar badge or run `omarchy-plugin-graft`
+  whenever you're ready to resume
 
-`git rebase --abort` at any point drops back to your pre-graft state. If an
-upstream tip somehow validates as broken, graft rolls back to where you
+In non-interactive / `--yes` runs, a conflict pauses and exits `1` with the
+plugin folder path and conflicted file list so scripts can handle it cleanly.
+If an upstream tip somehow validates as broken, graft rolls back to where you
 started (same rule as `omarchy plugin update`).
 
 ## Notes

@@ -74,6 +74,20 @@ echo "shell $*" >>"${FAKE_SHELL_LOG:-/dev/null}"
 exit 0
 STUB
 
+cat >"$WORK/stubs/omarchy-default-agent" <<'STUB'
+#!/bin/bash
+echo "${FAKE_DEFAULT_AGENT:-opencode}"
+STUB
+
+cat >"$WORK/stubs/omarchy-agent" <<'STUB'
+#!/bin/bash
+printf 'pwd=%s args=%s\n' "$PWD" "$*" >>"${FAKE_AGENT_LOG:-/dev/null}"
+if [[ -n ${FAKE_AGENT_SCRIPT:-} && -x $FAKE_AGENT_SCRIPT ]]; then
+  "$FAKE_AGENT_SCRIPT" "$PWD" "$@"
+fi
+exit 0
+STUB
+
 # Recording stub for the native updater: graft routes plain plugins
 # (origin = creator, no fork, no local commits) to it. It honors
 # OMARCHY_PLUGINS_DIR, which the real command hardcodes to
@@ -96,6 +110,7 @@ export PATH="$WORK/stubs:$PATH"
 export FAKE_GH_DIR="$WORK/gh"
 export FAKE_UPDATE_LOG="$WORK/update-stub.log"
 export FAKE_SHELL_LOG="$WORK/shell-stub.log"
+export FAKE_AGENT_LOG="$WORK/agent-stub.log"
 
 DIVERGED="$ROOT/bin/omarchy-plugin-diverged"
 GRAFT="$ROOT/bin/omarchy-plugin-graft"
@@ -322,16 +337,33 @@ check_eq "self-upstream routed to native update" yes \
 check_eq "native update fast-forwarded past self-upstream" "upstream self tick" \
   "$(git -C "$OMARCHY_PLUGINS_DIR/test.fifteen" log -1 --format=%s)"
 
-echo "== graft: rebased commits are pushed to the fork =="
+echo "== graft: rebased commits are pushed to the fork (even with stale origin ref) =="
 make_fork_clone p17 test.seventeen
 ahead_commits "$OMARCHY_PLUGINS_DIR/test.seventeen" 1 fork-local
+# Simulate the fork having moved on GitHub without a local 'git fetch origin'
+# (e.g., pushed from another machine or synced on GitHub) so refs/remotes/origin/main
+# is stale. push_to_fork must fetch origin first so --force-with-lease succeeds.
+rm -rf "$WORK/tmpfork"
+git clone -q "$WORK/fork-p17.git" "$WORK/tmpfork"
+(
+  cd "$WORK/tmpfork"
+  git config user.email t@t
+  git config user.name T
+  echo stale-other-machine >sub/other.txt
+  git add .
+  git commit -qm "stale fork tip"
+  git push -q origin main
+)
+rm -rf "$WORK/tmpfork"
 upstream_commit p17 "upstream push tick" push-line
 out=$("$GRAFT" test.seventeen --yes 2>&1)
 check_eq "push graft exit 0" 0 "$?"
-check_eq "fork received the rebased commit" "fork-local 1" \
+check_eq "fork received the rebased commit despite stale origin ref" "fork-local 1" \
   "$(git -C "$WORK/fork-p17.git" log -1 --format=%s)"
 check_eq "push summary reported" yes \
   "$(grep -q 'graft done for test.seventeen' <<<"$out" && echo yes)"
+check_eq "push confirmation printed" yes \
+  "$(grep -q 'Pushed to your GitHub fork' <<<"$out" && echo yes)"
 
 echo "== graft: rebase replay =="
 make_plugin_origin p5 test.five
@@ -460,6 +492,46 @@ check_eq "plugin 9 grafted" "local 1" "$(git -C "$W3/test.nine" log -1 --format=
 check_eq "plugin 10 grafted" "local 1" "$(git -C "$W3/test.ten" log -1 --format=%s)"
 check_eq "plugin 9 has upstream too" "upstream 9" "$(git -C "$W3/test.nine" log --format=%s -2 | tail -1)"
 
+echo "== graft: reset back to original plugin (--reset) =="
+# Fork setup: --reset discards local commits & untracked files, resets to
+# creator tip, rewires origin back to creator, removes upstream remote, and
+# leaves the remote fork repository untouched.
+make_fork_clone pr1 test.reset-fork
+ahead_commits "$OMARCHY_PLUGINS_DIR/test.reset-fork" 2 custom
+git -C "$OMARCHY_PLUGINS_DIR/test.reset-fork" push -q --force origin main
+upstream_commit pr1 "creator latest" creator-v2
+touch "$OMARCHY_PLUGINS_DIR/test.reset-fork/stray-file"
+fork_sha_before=$(git -C "$WORK/fork-pr1.git" rev-parse HEAD)
+: >"$FAKE_SHELL_LOG"
+"$GRAFT" test.reset-fork --reset --yes >/dev/null
+check_eq "fork --reset exit 0" 0 "$?"
+check_eq "fork --reset moved HEAD to creator tip" "creator latest" \
+  "$(git -C "$OMARCHY_PLUGINS_DIR/test.reset-fork" log -1 --format=%s)"
+check_eq "fork --reset cleaned untracked files" no \
+  "$([[ -e $OMARCHY_PLUGINS_DIR/test.reset-fork/stray-file ]] && echo yes || echo no)"
+check_eq "fork --reset rewired origin to creator" "$WORK/pr1.git" \
+  "$(git -C "$OMARCHY_PLUGINS_DIR/test.reset-fork" remote get-url origin)"
+check_eq "fork --reset removed upstream remote" no \
+  "$(git -C "$OMARCHY_PLUGINS_DIR/test.reset-fork" remote get-url upstream >/dev/null 2>&1 && echo yes || echo no)"
+check_eq "fork --reset did not touch user's fork repo" "$fork_sha_before" \
+  "$(git -C "$WORK/fork-pr1.git" rev-parse HEAD)"
+check_eq "fork --reset reloaded plugins" yes \
+  "$(grep -q 'shell -q shell reloadPlugins' "$FAKE_SHELL_LOG" && echo yes)"
+out=$("$DIVERGED" --json test.reset-fork)
+check_eq "fork --reset leaves plugin completely in sync" "[]" "$out"
+
+# Local-commits-only clone: --reset drops local commits and tracks origin cleanly.
+make_plugin_origin pr2 test.reset-local
+clone_plugin pr2 test.reset-local
+ahead_commits "$OMARCHY_PLUGINS_DIR/test.reset-local" 1 custom
+upstream_commit pr2 "creator fresh" fresh-v2
+"$GRAFT" test.reset-local --reset --yes >/dev/null
+check_eq "local --reset exit 0" 0 "$?"
+check_eq "local --reset moved HEAD to creator tip" "creator fresh" \
+  "$(git -C "$OMARCHY_PLUGINS_DIR/test.reset-local" log -1 --format=%s)"
+out=$("$DIVERGED" --json test.reset-local)
+check_eq "local --reset leaves plugin in sync" "[]" "$out"
+
 echo "== graft: interactive chooser (pseudo-tty) =="
 upstream_commit p9 "upstream chooser tick" chooser-line
 upstream_commit pa "upstream plain tick" plain-line
@@ -479,46 +551,192 @@ export OMARCHY_PLUGINS_DIR="$W3"
 if command -v script >/dev/null 2>&1; then
   export FAKE_GUM_QUEUE="$WORK/chooser-queue"
   export FAKE_GUM_MENU="$WORK/chooser-menu"
-  printf '2\n' >"$FAKE_GUM_QUEUE"
+  # Menu with 2 customized plugins + 1 unmodified plugin:
+  #   0: T (test.nine) — 1 creator update · 1 custom change
+  #   1: T (test.ten) — 1 creator update · 1 custom change
+  #   2: Update all 2 customized plugins
+  #   3: Update 1 unmodified plugin
+  #   4: Manage forks & custom plugins…
+  #   5: Done
+  printf '3\n' >"$FAKE_GUM_QUEUE"
   script -qec "$GRAFT" "$WORK/chooser-typescript" </dev/null >/dev/null
   menu_out="$(cat "$WORK/chooser-menu")"
   check_eq "chooser listed the carrier graft entry with upstream/main local count" yes \
-    "$(grep -q 'test.nine (1 upstream commit waiting; 1 local)' <<<"$menu_out" && echo yes)"
-  check_eq "chooser keeps plain plugins out of the graft list" no \
-    "$(grep -q '^test\.sixteen ' <<<"$menu_out" && echo yes || echo no)"
-  check_eq "chooser offered the separated plain-update entry" yes \
-    "$(grep -q "Update 1 plain plugin with 'omarchy plugin update'" <<<"$menu_out" && echo yes)"
-  check_eq "chooser offered the fork wizard" yes \
-    "$(grep -q 'Set up fork upstreams' <<<"$menu_out" && echo yes)"
-  check_eq "chooser routed plain plugins to native update" yes \
+    "$(grep -q 'T (test.nine) — 1 creator update · 1 custom change' <<<"$menu_out" && echo yes)"
+  check_eq "chooser grouped batch update right below customized plugins" yes \
+    "$(grep -q '^Update all 2 customized plugins$' <<<"$menu_out" && echo yes)"
+  check_eq "chooser keeps unmodified plugins out of the customized list" no \
+    "$(grep -q 'test\.sixteen —' <<<"$menu_out" && echo yes || echo no)"
+  check_eq "chooser offered the separated unmodified-plugin update entry" yes \
+    "$(grep -q '^Update 1 unmodified plugin$' <<<"$menu_out" && echo yes)"
+  check_eq "chooser offered the fork manager" yes \
+    "$(grep -q 'Manage forks & custom plugins' <<<"$menu_out" && echo yes)"
+  check_eq "chooser routed unmodified plugins to native update" yes \
     "$(grep -q '^update test.sixteen$' "$FAKE_UPDATE_LOG" && echo yes)"
-  check_eq "native update fast-forwarded the plain plugin" "upstream plain tick" \
+  check_eq "native update fast-forwarded the unmodified plugin" "upstream plain tick" \
     "$(git -C "$W3/test.sixteen" log -1 --format=%s)"
-  # Run 2: index 0 = the test.nine graft candidate.
-  printf '0\n' >"$FAKE_GUM_QUEUE"
+
+  # Run 2: pick test.nine (index 0), then pick action 0 ("Keep my changes & apply 1 creator update").
+  printf '0\n0\n' >"$FAKE_GUM_QUEUE"
   script -qec "$GRAFT" "$WORK/chooser-typescript2" </dev/null >/dev/null
+  sub_menu="$(cat "$WORK/chooser-menu")"
   tty_out="$(cat "$WORK/chooser-typescript2")"
+  check_eq "plugin submenu offers switch back to original plugin" yes \
+    "$(grep -q 'Switch back to original plugin' <<<"$sub_menu" && echo yes)"
   check_eq "chooser ran the graft" yes "$(grep -q 'graft done for test.nine' <<<"$tty_out" && echo yes)"
   check_eq "chooser integrated the incoming commit" "upstream chooser tick" \
     "$(git -C "$W3/test.nine" log --format=%s -3 | grep 'upstream chooser tick')"
-  # Run 3: "*" picks the last menu entry — ALL grafts the remaining carrier.
-  printf '*\n' >"$FAKE_GUM_QUEUE"
+
+  # Run 3: only 1 customized plugin remains (test.ten). "Update all" must NOT appear!
+  # Pick 0 (test.ten) -> 2 (← Back) -> 0 (test.ten) -> 0 (Keep my changes & apply).
+  printf '0\n2\n0\n0\n' >"$FAKE_GUM_QUEUE"
   script -qec "$GRAFT" "$WORK/chooser-typescript3" </dev/null >/dev/null
-  check_eq "chooser ALL grafted the remaining carrier" "upstream plain tick" \
+  # Also verify single-item main menu omits "Update all" by checking typescript output or a Done run.
+  check_eq "chooser grafted remaining carrier after Back round-trip" "upstream plain tick" \
     "$(git -C "$W3/test.ten" log --format=%s -3 | grep 'upstream plain tick')"
+
+  # Single customized plugin must NOT show "Update all ..." in the main menu.
+  upstream_commit pa "upstream single tick" single-line
+  printf '*\n' >"$FAKE_GUM_QUEUE"
+  script -qec "$GRAFT" "$WORK/chooser-typescript-single" </dev/null >/dev/null
+  menu_single="$(cat "$WORK/chooser-menu")"
+  check_eq "single customized plugin omits Update all entry" no \
+    "$(grep -q '^Update all ' <<<"$menu_single" && echo yes || echo no)"
+
+  # Switch back to original plugin via interactive submenu (index 0 -> index 1).
+  printf '0\n1\n' >"$FAKE_GUM_QUEUE"
+  script -qec "$GRAFT" "$WORK/chooser-typescript-reset" </dev/null >/dev/null
+  check_eq "submenu switch-back reset test.ten to creator tip" "upstream single tick" \
+    "$(git -C "$W3/test.ten" log -1 --format=%s)"
 
   # Paused rebase must appear in chooser even when incoming == 0!
   mkdir -p "$W3/test.ten/.git/rebase-merge"
-  printf '1\n' >"$FAKE_GUM_QUEUE"
-  # Pick "── Set up fork upstreams…" or just verify menu_out; give 0 to see menu
-  export FAKE_GUM_CONFIRM=no
-  printf '0\n' >"$FAKE_GUM_QUEUE"
+  printf '*\n' >"$FAKE_GUM_QUEUE"
   script -qec "$GRAFT" "$WORK/chooser-typescript4" </dev/null >/dev/null
   menu_out="$(cat "$WORK/chooser-menu")"
   check_eq "chooser surfaces paused rebase" yes \
-    "$(grep -q 'test.ten (graft paused mid-rebase — resume)' <<<"$menu_out" && echo yes)"
+    "$(grep -q 'paused mid-update' <<<"$menu_out" && echo yes)"
   rmdir "$W3/test.ten/.git/rebase-merge"
-  unset FAKE_GUM_CONFIRM FAKE_GUM_QUEUE FAKE_GUM_MENU
+
+  echo "== graft: interactive conflict resolution (pseudo-tty) =="
+  # Helper to set up a conflicting fork plugin in an isolated directory.
+  W4="$WORK/plugins-w4"
+  mkdir -p "$W4"
+  export OMARCHY_PLUGINS_DIR="$W4"
+  setup_conflict_plugin() { # $1 origin basename, $2 plugin id
+    make_plugin_origin "$1" "$2"
+    git clone -q "$WORK/$1.git" "$W4/$2"
+    git -C "$W4/$2" config user.email t@t
+    git -C "$W4/$2" config user.name T
+    git -C "$W4/$2" remote rename origin upstream
+    git clone -q --bare "$WORK/$1.git" "$WORK/fork-$1.git"
+    git -C "$W4/$2" remote add origin "$WORK/fork-$1.git"
+    git -C "$W4/$2" fetch -q origin
+    echo "my-custom-version" >"$W4/$2/sub/Service.qml"
+    git -C "$W4/$2" add sub/Service.qml
+    git -C "$W4/$2" commit -qm "my custom change"
+    upstream_commit "$1" "creator rewrite" "creator-new-version"
+  }
+
+  # Conflict menu layout (with omarchy-agent stub present):
+  #   0: Ask OpenCode to review & resolve this conflict
+  #   1: Open sub/Service.qml in editor (then continue)
+  #   2: Keep my version of sub/Service.qml
+  #   3: Use creator's version of sub/Service.qml
+  #   4: Open a shell in this folder (resolve manually, then type 'exit')
+  #   5: Cancel update & restore previous state
+  #   6: Switch back to original plugin (discard all my changes)
+  #   7: Leave paused for later
+
+  # 0) Ask default agent to review & resolve (index 0) — stub agent resolves & finishes rebase
+  setup_conflict_plugin pc0 test.c0
+  cat >"$WORK/stubs/fake-agent-resolve" <<'AG'
+#!/bin/bash
+dir="$1"
+echo "agent-merged-version" >"$dir/sub/Service.qml"
+git -C "$dir" add sub/Service.qml
+GIT_EDITOR=/bin/true git -C "$dir" rebase --continue >/dev/null 2>&1
+AG
+  chmod +x "$WORK/stubs/fake-agent-resolve"
+  : >"$FAKE_AGENT_LOG"
+  printf '0\n' >"$FAKE_GUM_QUEUE"
+  FAKE_AGENT_SCRIPT="$WORK/stubs/fake-agent-resolve" script -qec "$GRAFT test.c0" "$WORK/conflict-agent.ts" </dev/null >/dev/null
+  agent_menu="$(cat "$WORK/chooser-menu")"
+  check_eq "interactive conflict: menu offers default agent option" yes \
+    "$(grep -q '^Ask OpenCode to review & resolve this conflict$' <<<"$agent_menu" && echo yes)"
+  check_eq "interactive conflict: agent launched inline in plugin dir with prompt" yes \
+    "$(grep -qF "pwd=$W4/test.c0 args=--inline --pick --prompt" "$FAKE_AGENT_LOG" && echo yes)"
+  check_eq "interactive conflict: agent resolution kept" "agent-merged-version" \
+    "$(cat "$W4/test.c0/sub/Service.qml")"
+  check_eq "interactive conflict: agent resolution cleared rebase" false \
+    "$([[ -d $W4/test.c0/.git/rebase-merge ]] && echo true || echo false)"
+  check_eq "interactive conflict: agent resolution pushed to fork" "my custom change" \
+    "$(git -C "$WORK/fork-pc0.git" log -1 --format=%s)"
+
+  # 1) Keep my version (conflict menu index 2)
+  setup_conflict_plugin pc1 test.c1
+  printf '2\n' >"$FAKE_GUM_QUEUE"
+  script -qec "$GRAFT test.c1" "$WORK/conflict-mine.ts" </dev/null >/dev/null
+  check_eq "interactive conflict: keep my version kept user content" "my-custom-version" \
+    "$(cat "$W4/test.c1/sub/Service.qml")"
+  check_eq "interactive conflict: keep my version cleared rebase" false \
+    "$([[ -d $W4/test.c1/.git/rebase-merge ]] && echo true || echo false)"
+  check_eq "interactive conflict: keep my version pushed to fork" "my custom change" \
+    "$(git -C "$WORK/fork-pc1.git" log -1 --format=%s)"
+
+  # 2) Use creator's version (conflict menu index 3) — exercises empty-commit --skip!
+  setup_conflict_plugin pc2 test.c2
+  printf '3\n' >"$FAKE_GUM_QUEUE"
+  script -qec "$GRAFT test.c2" "$WORK/conflict-creator.ts" </dev/null >/dev/null
+  check_eq "interactive conflict: use creator version adopted creator content" "creator-new-version" \
+    "$(cat "$W4/test.c2/sub/Service.qml")"
+  check_eq "interactive conflict: use creator version cleared rebase" false \
+    "$([[ -d $W4/test.c2/.git/rebase-merge ]] && echo true || echo false)"
+  check_eq "interactive conflict: use creator version clean in survey" "[]" \
+    "$("$DIVERGED" --json test.c2)"
+
+  # 3) Open in editor (conflict menu index 1) — stub editor resolves cleanly, auto-stages & continues!
+  setup_conflict_plugin pc3 test.c3
+  cat >"$WORK/stubs/fake-editor" <<'ED'
+#!/bin/bash
+echo "merged-in-editor" >"$1"
+ED
+  chmod +x "$WORK/stubs/fake-editor"
+  printf '1\n' >"$FAKE_GUM_QUEUE"
+  VISUAL="" EDITOR="$WORK/stubs/fake-editor" script -qec "$GRAFT test.c3" "$WORK/conflict-ed.ts" </dev/null >/dev/null
+  check_eq "interactive conflict: editor resolution kept" "merged-in-editor" \
+    "$(cat "$W4/test.c3/sub/Service.qml")"
+  check_eq "interactive conflict: editor resolution cleared rebase" false \
+    "$([[ -d $W4/test.c3/.git/rebase-merge ]] && echo true || echo false)"
+
+  # 4) Cancel update & restore previous state (conflict menu index 5)
+  setup_conflict_plugin pc4 test.c4
+  printf '5\n' >"$FAKE_GUM_QUEUE"
+  script -qec "$GRAFT test.c4" "$WORK/conflict-abort.ts" </dev/null >/dev/null
+  check_eq "interactive conflict: cancel restored pre-graft HEAD" "my custom change" \
+    "$(git -C "$W4/test.c4" log -1 --format=%s)"
+  check_eq "interactive conflict: cancel cleared rebase" false \
+    "$([[ -d $W4/test.c4/.git/rebase-merge ]] && echo true || echo false)"
+
+  # 5) Switch back to original plugin right from conflict menu (conflict menu index 6)
+  setup_conflict_plugin pc5 test.c5
+  printf '6\n' >"$FAKE_GUM_QUEUE"
+  script -qec "$GRAFT test.c5" "$WORK/conflict-reset.ts" </dev/null >/dev/null
+  check_eq "interactive conflict: switch back reset to creator tip" "creator rewrite" \
+    "$(git -C "$W4/test.c5" log -1 --format=%s)"
+  check_eq "interactive conflict: switch back removed upstream remote" no \
+    "$(git -C "$W4/test.c5" remote get-url upstream >/dev/null 2>&1 && echo yes || echo no)"
+
+  # 6) Leave paused for later (conflict menu index 7) — exits cleanly while staying paused
+  setup_conflict_plugin pc6 test.c6
+  printf '7\n' >"$FAKE_GUM_QUEUE"
+  script -qec "$GRAFT test.c6" "$WORK/conflict-pause.ts" </dev/null >/dev/null
+  check_eq "interactive conflict: leave paused exits 0" 0 "$?"
+  check_eq "interactive conflict: leave paused stays in rebase" true \
+    "$([[ -d $W4/test.c6/.git/rebase-merge ]] && echo true || echo false)"
+
+  export OMARCHY_PLUGINS_DIR="$W3"
+  unset FAKE_GUM_QUEUE FAKE_GUM_MENU
 else
   echo "  skip - script(1) unavailable"
 fi
@@ -532,7 +750,7 @@ rm "$W3/test.ten/dirty-note"
 
 out=$("$GRAFT" 2>&1)
 check_eq "empty state exits 0" 0 "$?"
-check_eq "empty state reports nothing waiting" yes "$(grep -q 'No upstream changes waiting' <<<"$out" && echo yes)"
+check_eq "empty state reports nothing waiting" yes "$(grep -q 'All plugins are up to date' <<<"$out" && echo yes)"
 check_eq "empty state suggests the fork wizard" yes "$(grep -q 'omarchy-plugin-fork' <<<"$out" && echo yes)"
 
 # ---- fork ------------------------------------------------------------------
