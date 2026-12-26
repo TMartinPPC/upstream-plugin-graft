@@ -14,7 +14,7 @@ after graft: A---B---E---F (upstream 1.4)
                            C'--D'  (your changes, replayed)
 ```
 
-![Graft review](docs/graft-review.png)
+![Plugin Graft preview](preview.png)
 
 ## What's here
 
@@ -120,8 +120,34 @@ omarchy plugin enable io.github.tmartinppc.plugin-graft --section right
 omarchy bar put io.github.tmartinppc.plugin-graft --section right
 ```
 
-Requires: Omarchy 4.6+, git, jq, gum (all ship with Omarchy), and `gh` for
-GitHub fork auto-detection and `omarchy-plugin-fork <id>`.
+## Dependencies
+
+- **Required (ship with Omarchy 4.6+):** `git`, `jq`, `gum`, `omarchy-shell`, `omarchy-plugin-validate`, `omarchy-plugin-update`
+- **Optional:**
+  - `gh` (GitHub CLI) — for GitHub fork auto-detection and one-click forking in `omarchy-plugin-fork`
+  - `delta` — for syntax-highlighted diff stats during update review
+  - An Omarchy default coding agent (`omarchy default agent`) — for the optional in-terminal AI conflict review
+
+## Remove
+
+If installed with `omarchy plugin add`:
+
+```sh
+omarchy plugin remove io.github.tmartinppc.plugin-graft
+```
+
+If you also ran `./install.sh`, remove the optional `~/.local/bin` CLI links/copies (and standalone lib if `--copy` was used):
+
+```sh
+rm -f ~/.local/bin/omarchy-plugin-graft \
+      ~/.local/bin/omarchy-plugin-diverged \
+      ~/.local/bin/omarchy-plugin-fork
+rm -rf ~/.local/lib/omarchy-plugin-graft
+```
+
+## License
+
+[MIT](LICENSE) © Tom Martin
 
 ## Handling update conflicts
 
