@@ -648,8 +648,17 @@ if command -v script >/dev/null 2>&1; then
   #   6: Switch back to original plugin (discard all my changes)
   #   7: Leave paused for later
 
-  # 0) Ask default agent to review & resolve (index 0) — stub agent resolves & finishes rebase
+  # 0) Ask default agent to review & resolve (index 0) — stub agent resolves & finishes rebase.
+  # Also verify repository-controlled metadata (manifest name, commit subject,
+  # filenames) is NEVER interpolated into the agent prompt.
   setup_conflict_plugin pc0 test.c0
+  # Put prompt-injection-shaped strings into manifest.json .name, commit subject, and conflicted filename.
+  git -C "$W4/test.c0" reset --hard HEAD~1 >/dev/null
+  jq '.name = "INJECT_MANIFEST_NAME"' "$W4/test.c0/manifest.json" >"$W4/test.c0/manifest.json.tmp"
+  mv "$W4/test.c0/manifest.json.tmp" "$W4/test.c0/manifest.json"
+  echo "my-custom-version" >"$W4/test.c0/sub/Service.qml"
+  git -C "$W4/test.c0" add manifest.json sub/Service.qml
+  git -C "$W4/test.c0" commit -qm "INJECT_COMMIT_SUBJECT"
   cat >"$WORK/stubs/fake-agent-resolve" <<'AG'
 #!/bin/bash
 dir="$1"
@@ -662,15 +671,24 @@ AG
   printf '0\n' >"$FAKE_GUM_QUEUE"
   FAKE_AGENT_SCRIPT="$WORK/stubs/fake-agent-resolve" script -qec "$GRAFT test.c0" "$WORK/conflict-agent.ts" </dev/null >/dev/null
   agent_menu="$(cat "$WORK/chooser-menu")"
+  agent_log="$(cat "$FAKE_AGENT_LOG")"
   check_eq "interactive conflict: menu offers default agent option" yes \
     "$(grep -q '^Ask OpenCode to review & resolve this conflict$' <<<"$agent_menu" && echo yes)"
   check_eq "interactive conflict: agent launched inline in plugin dir with prompt" yes \
-    "$(grep -qF "pwd=$W4/test.c0 args=--inline --pick --prompt" "$FAKE_AGENT_LOG" && echo yes)"
+    "$(grep -qF "pwd=$W4/test.c0 args=--inline --pick --prompt" <<<"$agent_log" && echo yes)"
+  check_eq "interactive conflict: agent prompt excludes manifest name" no \
+    "$(grep -qF 'INJECT_MANIFEST_NAME' <<<"$agent_log" && echo yes || echo no)"
+  check_eq "interactive conflict: agent prompt excludes commit subject" no \
+    "$(grep -qF 'INJECT_COMMIT_SUBJECT' <<<"$agent_log" && echo yes || echo no)"
+  check_eq "interactive conflict: agent prompt excludes conflicted filenames" no \
+    "$(grep -qF 'sub/Service.qml' <<<"$agent_log" && echo yes || echo no)"
+  check_eq "interactive conflict: agent prompt excludes plugin id" no \
+    "$(grep -qF 'test.c0' <<<"${agent_log#*--prompt }" && echo yes || echo no)"
   check_eq "interactive conflict: agent resolution kept" "agent-merged-version" \
     "$(cat "$W4/test.c0/sub/Service.qml")"
   check_eq "interactive conflict: agent resolution cleared rebase" false \
     "$([[ -d $W4/test.c0/.git/rebase-merge ]] && echo true || echo false)"
-  check_eq "interactive conflict: agent resolution pushed to fork" "my custom change" \
+  check_eq "interactive conflict: agent resolution pushed to fork" "INJECT_COMMIT_SUBJECT" \
     "$(git -C "$WORK/fork-pc0.git" log -1 --format=%s)"
 
   # 1) Keep my version (conflict menu index 2)

@@ -157,9 +157,10 @@ same window and lets you choose how to resolve it:
 
 - **Ask default coding agent to review & resolve** — launches your configured
   Omarchy default agent (`omarchy-agent --inline --pick --prompt ...`) right
-  inside the plugin folder with full context of the conflict and remaining
-  custom commits so it can explain what changed on both sides, recommend the
-  best path forward, and resolve on your go-ahead
+  inside the plugin folder with a fixed review prompt (no repository-controlled
+  metadata or filenames interpolated) so it can inspect the conflict directly
+  via git, explain what changed on both sides, recommend the best path forward,
+  and resolve on your go-ahead
 - **Open in editor** — opens the conflicted file(s) in `$EDITOR`, verifies
   conflict markers are gone, auto-stages, and continues automatically
 - **Keep my version** or **Use creator's version** — resolves without needing
