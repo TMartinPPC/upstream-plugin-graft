@@ -32,7 +32,7 @@ after graft: A---B---E---F (upstream 1.4)
     `--fetch` it is purely local and sees upstream tips only as of the last
     graft; `--fetch` refreshes each graft-relevant plugin's tip first (what
     the bar widget uses, so "nothing waiting" is trustworthy).
-  - `omarchy-plugin-graft [id | --all] [--reset] [--yes]` — fetch the creator's
+  - `omarchy-plugin-graft [id | --all] [--reset [--commit <40-char-sha>]] [--yes]` — fetch the creator's
     default-branch tip, review what's incoming, then:
     - no local commits? behaves exactly like `omarchy plugin update`
       (review + confirm + `--ff-only`)
@@ -42,7 +42,10 @@ after graft: A---B---E---F (upstream 1.4)
     - fork setups (`upstream` remote, see below): offers to force-with-lease
       push replayed commits back to your fork after grafting
     - `--reset`: discards local custom changes and switches the plugin back
-      to track the original creator directly (your GitHub fork is not deleted)
+      to an exact, verified creator commit (your GitHub fork is not deleted).
+      Interactively you review and choose between the already-installed local
+      base snapshot (zero new upstream code) or a reviewed exact creator SHA
+      before confirming; non-interactive `--reset --yes` requires `--commit <40-char-sha>`.
     - reloads plugins in the running Omarchy shell (`omarchy-shell -q shell reloadPlugins`)
       once any update lands and refreshes the bar badge via `ShellIpc`
     - run with no id for a plain-English interactive menu grouped by

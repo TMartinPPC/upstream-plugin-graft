@@ -2,7 +2,7 @@
 
 # omarchy:summary=Graft upstream changes onto locally-modified Omarchy plugins
 # omarchy:group=plugin
-# omarchy:args=[id | --all] [--reset] [--yes]
+# omarchy:args=[id | --all] [--reset [--commit <40-char-sha>]] [--yes]
 
 # `omarchy plugin update` refuses to fast-forward a plugin you have committed
 # to. This tool is the missing half: it fetches the original creator's default
@@ -44,6 +44,7 @@ source "$COMMON_LIB"
 PLUGINS_DIR="${OMARCHY_PLUGINS_DIR:-$HOME/.config/omarchy/plugins}"
 ASSUME_YES=0
 RESET_MODE=0
+RESET_COMMIT=""
 GRAFTED_ANY=0
 LAST_GRAFT_CHANGED=0
 LAST_GRAFT_REBASED=0
@@ -512,8 +513,26 @@ abort_rebase() {
   return 0
 }
 
+show_diff() {
+  local dir="$1" from_ref="$2" to_ref="$3"
+  if omarchy-cmd-present delta; then
+    git -C "$dir" diff "$from_ref" "$to_ref" | delta --paging=never || true
+  else
+    git -C "$dir" diff "$from_ref" "$to_ref" || true
+  fi
+}
+
+show_diff_stat() {
+  local dir="$1" from_ref="$2" to_ref="$3"
+  if omarchy-cmd-present delta; then
+    git -C "$dir" diff --stat "$from_ref" "$to_ref" | delta --paging=never || true
+  else
+    git -C "$dir" diff --stat "$from_ref" "$to_ref" || true
+  fi
+}
+
 reset_to_original() {
-  local id="$1"
+  local id="$1" pinned_sha="${2:-}"
   local dir="$PLUGINS_DIR/$id"
   [[ -d $dir/.git ]] || fail "plugin '$id' is not a git checkout"
 
@@ -526,66 +545,202 @@ reset_to_original() {
   label=$(plugin_display_name "$dir" "$id")
   has_real_upstream "$dir" && is_fork=1
 
-  echo
-  echo "Switch $label back to the original plugin"
-  echo "  Creator repo: $creator_url"
-  if (( is_fork )); then
-    echo "  • Discards local custom changes and resets your installed copy to the creator's latest version."
-    echo "  • Switches this folder back to track the creator directly (removes the 'upstream' remote)."
-    [[ -n $origin_url ]] && echo "  • Your fork ($origin_url) is NOT deleted — your commits stay safe there."
+  # Determine pre-rebase HEAD and already-installed local upstream base so
+  # restore never blindly activates an unreviewed moving remote HEAD.
+  local orig_head rdir base_sha=""
+  rdir=$(rebase_meta_dir "$dir")
+  if [[ -n $rdir && -r $rdir/orig-head ]]; then
+    orig_head=$(tr -d '[:space:]' <"$rdir/orig-head")
   else
-    echo "  • Discards local commits and uncommitted edits in $dir."
-    echo "  • Resets your installed copy to the creator's latest version."
+    orig_head=$(git -C "$dir" rev-parse HEAD)
   fi
-  echo
-  confirm "Discard custom changes in $label and switch back to the original plugin?" || {
-    echo "Cancelled; $label was not changed."
-    return 0
-  }
-
-  if ! git -C "$dir" fetch --quiet "$remote" HEAD; then
-    echo "omarchy-plugin-graft: could not fetch original plugin from $creator_url" >&2
-    return 1
+  if [[ -n $(git -C "$dir" rev-parse --verify --quiet "$up" 2>/dev/null) ]]; then
+    base_sha=$(git -C "$dir" merge-base "$orig_head" "$up" 2>/dev/null || true)
+    [[ $base_sha =~ ^[0-9a-f]{40}$ ]] || base_sha=""
   fi
 
-  local onto_sha pre_head branch
-  onto_sha=$(git -C "$dir" rev-parse FETCH_HEAD)
+  local target_sha=""
+
+  if [[ -n $pinned_sha ]]; then
+    pinned_sha="${pinned_sha,,}"
+    [[ $pinned_sha =~ ^[0-9a-f]{40}$ ]] ||
+      fail "--commit requires a full 40-character hexadecimal commit SHA (got '$pinned_sha')"
+
+    if ! git -C "$dir" cat-file -e "${pinned_sha}^{commit}" 2>/dev/null; then
+      git -C "$dir" fetch --quiet "$remote" "$pinned_sha" 2>/dev/null ||
+        git -C "$dir" fetch --quiet "$remote" HEAD 2>/dev/null || true
+    fi
+    local resolved_sha
+    resolved_sha=$(git -C "$dir" rev-parse --verify --quiet "${pinned_sha}^{commit}" 2>/dev/null || true)
+    [[ $resolved_sha == "$pinned_sha" ]] ||
+      fail "exact commit '$pinned_sha' was not found in $creator_url"
+    target_sha="$pinned_sha"
+
+    echo
+    echo "Switch $label back to the original plugin"
+    echo "  Creator repo:  $creator_url"
+    echo "  Exact commit:  $target_sha"
+    echo "  Commit info:   $(git -C "$dir" show -s --format='%ad %an — %s' --date=short "$target_sha" 2>/dev/null || true)"
+    if (( is_fork )); then
+      echo "  • Discards local custom changes and switches this folder to track the creator directly."
+      [[ -n $origin_url ]] && echo "  • Your fork ($origin_url) is NOT deleted — your commits stay safe there."
+    else
+      echo "  • Discards local commits and uncommitted edits in $dir."
+    fi
+    echo
+    show_diff_stat "$dir" "$orig_head" "$target_sha"
+    echo
+    confirm "Discard custom changes in $label and activate exact commit $target_sha?" || {
+      echo "Cancelled; $label was not changed."
+      return 0
+    }
+  else
+    # Never allow unattended --reset --yes against a moving remote HEAD.
+    if (( ASSUME_YES )) || ! interactive; then
+      fail "--reset without interactive review requires --commit <40-char-sha> to bind restore to a verified exact snapshot"
+    fi
+
+    # Fetch read-only BEFORE asking for confirmation so the user reviews the
+    # exact 40-character commit SHA and diff (or chooses the already-installed
+    # local base snapshot with zero new upstream code).
+    local remote_sha=""
+    if git -C "$dir" fetch --quiet "$remote" HEAD 2>/dev/null; then
+      remote_sha=$(git -C "$dir" rev-parse --verify --quiet "FETCH_HEAD^{commit}" 2>/dev/null || true)
+      [[ $remote_sha =~ ^[0-9a-f]{40}$ ]] || remote_sha=""
+    fi
+
+    if [[ -z $base_sha && -z $remote_sha ]]; then
+      echo "omarchy-plugin-graft: could not resolve a local or remote snapshot from $creator_url" >&2
+      return 1
+    fi
+
+    while :; do
+      echo
+      echo "Switch $label back to the original plugin"
+      echo "  Creator repo: $creator_url"
+      if (( is_fork )); then
+        echo "  • Discards local custom changes and switches this folder to track the creator directly."
+        [[ -n $origin_url ]] && echo "  • Your fork ($origin_url) is NOT deleted — your commits stay safe there."
+      else
+        echo "  • Discards local commits and uncommitted edits in $dir."
+      fi
+      if [[ -n $base_sha ]]; then
+        echo "  Already-installed base: $base_sha"
+        echo "    $(git -C "$dir" show -s --format='%ad %an — %s' --date=short "$base_sha" 2>/dev/null || true)"
+      fi
+      if [[ -n $remote_sha && $remote_sha != "$base_sha" ]]; then
+        echo "  Creator latest commit:  $remote_sha"
+        echo "    $(git -C "$dir" show -s --format='%ad %an — %s' --date=short "$remote_sha" 2>/dev/null || true)"
+        echo "  New upstream commits since base:"
+        git -C "$dir" log --oneline "${base_sha:-$orig_head}..$remote_sha" 2>/dev/null | head -20 | sed 's/^/    /'
+      fi
+      echo
+      local preview_sha="${remote_sha:-$base_sha}"
+      show_diff_stat "$dir" "$orig_head" "$preview_sha"
+      echo
+
+      local -a rmenu=()
+      local -a ractions=()
+      if [[ -n $base_sha ]]; then
+        rmenu+=("Reset to already-installed base (${base_sha:0:12}) — no new upstream code")
+        ractions+=(use_base)
+      fi
+      if [[ -n $remote_sha && $remote_sha != "$base_sha" ]]; then
+        rmenu+=("Inspect full diff of creator commit (${remote_sha:0:12})")
+        ractions+=(diff_remote)
+        rmenu+=("Reset to reviewed creator commit (${remote_sha:0:12})")
+        ractions+=(use_remote)
+      elif [[ -n $base_sha ]]; then
+        rmenu+=("Inspect full diff vs base (${base_sha:0:12})")
+        ractions+=(diff_base)
+      fi
+      rmenu+=("Cancel")
+      ractions+=(cancel)
+
+      local rchoice ract=""
+      rchoice=$(printf '%s\n' "${rmenu[@]}" | gum choose --header "Select the exact snapshot to restore for $label:") || {
+        echo "Cancelled; $label was not changed."
+        return 0
+      }
+      local k
+      for k in "${!rmenu[@]}"; do
+        if [[ ${rmenu[$k]} == "$rchoice" ]]; then
+          ract=${ractions[$k]}
+          break
+        fi
+      done
+
+      case "$ract" in
+      diff_remote)
+        echo
+        show_diff "$dir" "$orig_head" "$remote_sha"
+        ;;
+      diff_base)
+        echo
+        show_diff "$dir" "$orig_head" "$base_sha"
+        ;;
+      use_base)
+        target_sha="$base_sha"
+        break
+        ;;
+      use_remote)
+        target_sha="$remote_sha"
+        break
+        ;;
+      *)
+        echo "Cancelled; $label was not changed."
+        return 0
+        ;;
+      esac
+    done
+
+    echo
+    confirm "Discard custom changes in $label and activate exact commit $target_sha?" || {
+      echo "Cancelled; $label was not changed."
+      return 0
+    }
+  fi
+
+  # Final verification: only activate an exact, locally verified 40-char commit.
+  [[ $target_sha =~ ^[0-9a-f]{40}$ ]] || fail "invalid restore commit '$target_sha'"
+  [[ $(git -C "$dir" rev-parse --verify --quiet "${target_sha}^{commit}" 2>/dev/null) == "$target_sha" ]] ||
+    fail "restore commit '$target_sha' is not a valid commit object"
 
   if in_rebase "$dir"; then
     git -C "$dir" rebase --abort >/dev/null 2>&1 || true
   fi
+  local pre_head branch target_branch
   pre_head=$(git -C "$dir" rev-parse HEAD)
   branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "HEAD")
 
   if [[ $branch == HEAD ]]; then
-    git -C "$dir" checkout -B main "$onto_sha" >/dev/null 2>&1
+    target_branch="main"
+    git -C "$dir" checkout -B "$target_branch" "$target_sha" >/dev/null 2>&1
   else
-    git -C "$dir" reset --hard "$onto_sha" >/dev/null 2>&1
+    target_branch="$branch"
+    git -C "$dir" reset --hard "$target_sha" >/dev/null 2>&1
   fi
   git -C "$dir" clean -fd >/dev/null 2>&1 || true
 
   if ! omarchy-plugin-validate "$dir"; then
     git -C "$dir" reset --hard "$pre_head" >/dev/null 2>&1
-    echo "omarchy-plugin-graft: original version of '$id' failed validation; rolled back" >&2
+    echo "omarchy-plugin-graft: original version of '$id' ($target_sha) failed validation; rolled back" >&2
     return 1
   fi
 
+  # Bind remote tracking refs directly to the exact verified commit without
+  # fetching a moving branch post-approval.
   if (( is_fork )); then
     git -C "$dir" remote set-url origin -- "$creator_url"
     git -C "$dir" remote remove upstream
-    git -C "$dir" fetch --quiet origin >/dev/null 2>&1 || true
-    git -C "$dir" remote set-head origin -a >/dev/null 2>&1 || true
-    if [[ -z $(git -C "$dir" rev-parse --verify --quiet refs/remotes/origin/HEAD 2>/dev/null) ]]; then
-      git -C "$dir" update-ref refs/remotes/origin/HEAD "$onto_sha"
-    fi
+    git -C "$dir" update-ref "refs/remotes/origin/$target_branch" "$target_sha"
+    git -C "$dir" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$target_branch"
   else
-    git -C "$dir" update-ref "$up" "$onto_sha"
+    git -C "$dir" update-ref "$up" "$target_sha"
   fi
 
   GRAFTED_ANY=1
-  local head_short
-  head_short=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || true)
-  echo "Switched $label back to the original plugin (HEAD is now $head_short)."
+  echo "Switched $label back to the original plugin at exact commit $target_sha."
   echo "Future updates will be handled automatically by 'omarchy plugin update'."
   return 0
 }
@@ -720,6 +875,15 @@ while (( $# > 0 )); do
     RESET_MODE=1
     shift
     ;;
+  --commit)
+    (( $# >= 2 )) || fail "--commit requires a 40-character commit SHA"
+    RESET_COMMIT="$2"
+    shift 2
+    ;;
+  --commit=*)
+    RESET_COMMIT="${1#--commit=}"
+    shift
+    ;;
   --all)
     id="--all"
     shift
@@ -727,7 +891,7 @@ while (( $# > 0 )); do
   -h | --help)
     cat <<USAGE
 Usage: omarchy-plugin-graft [id | --all] [--yes]
-       omarchy-plugin-graft <id> --reset [--yes]
+       omarchy-plugin-graft <id> --reset [--commit <40-char-sha>] [--yes]
 
 Brings creator updates into a plugin you have customized:
   - no local changes: reviews incoming updates and fast-forwards (like
@@ -736,8 +900,11 @@ Brings creator updates into a plugin you have customized:
     if a conflict occurs, resolve it and re-run (or cancel/switch back)
   - fork setup (upstream remote): offers to push updated commits back to
     your GitHub fork after merging
-  - --reset: discards custom local changes and switches the plugin back
-    to track the original creator directly (your GitHub fork is not deleted)
+  - --reset: discards custom local changes and switches the plugin back to an
+    exact verified creator commit (your GitHub fork is not deleted). In
+    interactive mode you review and pick the exact snapshot (the already-
+    installed base or a reviewed creator commit); with --yes, --commit
+    <40-char-sha> is required.
 
 Run with no arguments for an interactive menu.
 USAGE
@@ -836,6 +1003,10 @@ build_display_labels() {
     fi
   done
 }
+
+if [[ -n $RESET_COMMIT && $RESET_MODE -eq 0 ]]; then
+  fail "--commit can only be used with --reset"
+fi
 
 if [[ -n $id ]]; then
   if (( RESET_MODE )); then
@@ -1201,7 +1372,7 @@ for i in "${!targets[@]}"; do
     fi
     ;;
   reset)
-    reset_to_original "$t" || rc=1
+    reset_to_original "$t" "$RESET_COMMIT" || rc=1
     ;;
   abort)
     abort_rebase "$t" || rc=1

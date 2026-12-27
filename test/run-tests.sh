@@ -492,21 +492,35 @@ check_eq "plugin 9 grafted" "local 1" "$(git -C "$W3/test.nine" log -1 --format=
 check_eq "plugin 10 grafted" "local 1" "$(git -C "$W3/test.ten" log -1 --format=%s)"
 check_eq "plugin 9 has upstream too" "upstream 9" "$(git -C "$W3/test.nine" log --format=%s -2 | tail -1)"
 
-echo "== graft: reset back to original plugin (--reset) =="
-# Fork setup: --reset discards local commits & untracked files, resets to
-# creator tip, rewires origin back to creator, removes upstream remote, and
-# leaves the remote fork repository untouched.
+echo "== graft: reset back to original plugin (--reset --commit) =="
+export OMARCHY_PLUGINS_DIR="$WORK/plugins"
+# Non-interactive --reset --yes MUST refuse without an explicit 40-char --commit SHA,
+# so restore can never blindly activate an unreviewed moving remote HEAD.
 make_fork_clone pr1 test.reset-fork
+base_pr1_sha=$(git -C "$OMARCHY_PLUGINS_DIR/test.reset-fork" rev-parse HEAD)
 ahead_commits "$OMARCHY_PLUGINS_DIR/test.reset-fork" 2 custom
 git -C "$OMARCHY_PLUGINS_DIR/test.reset-fork" push -q --force origin main
-upstream_commit pr1 "creator latest" creator-v2
+upstream_commit pr1 "creator pinned target" creator-v2
+pinned_pr1_sha=$(git -C "$WORK/pr1.git" rev-parse HEAD)
+# Advance creator repo one commit FURTHER past pinned_pr1_sha to prove --commit
+# binds strictly to the requested exact SHA rather than moving HEAD.
+upstream_commit pr1 "creator newer unreviewed" creator-v3
 touch "$OMARCHY_PLUGINS_DIR/test.reset-fork/stray-file"
 fork_sha_before=$(git -C "$WORK/fork-pr1.git" rev-parse HEAD)
-: >"$FAKE_SHELL_LOG"
-"$GRAFT" test.reset-fork --reset --yes >/dev/null
-check_eq "fork --reset exit 0" 0 "$?"
-check_eq "fork --reset moved HEAD to creator tip" "creator latest" \
+
+"$GRAFT" test.reset-fork --reset --yes >/dev/null 2>&1
+check_eq "unpinned --reset --yes refused" 1 "$?"
+check_eq "unpinned --reset --yes left HEAD untouched" "custom 2" \
   "$(git -C "$OMARCHY_PLUGINS_DIR/test.reset-fork" log -1 --format=%s)"
+
+"$GRAFT" test.reset-fork --reset --commit not-a-sha --yes >/dev/null 2>&1
+check_eq "invalid --commit SHA refused" 1 "$?"
+
+: >"$FAKE_SHELL_LOG"
+"$GRAFT" test.reset-fork --reset --commit "$pinned_pr1_sha" --yes >/dev/null
+check_eq "fork --reset --commit exit 0" 0 "$?"
+check_eq "fork --reset --commit pinned to exact SHA (not newer moving HEAD)" "$pinned_pr1_sha" \
+  "$(git -C "$OMARCHY_PLUGINS_DIR/test.reset-fork" rev-parse HEAD)"
 check_eq "fork --reset cleaned untracked files" no \
   "$([[ -e $OMARCHY_PLUGINS_DIR/test.reset-fork/stray-file ]] && echo yes || echo no)"
 check_eq "fork --reset rewired origin to creator" "$WORK/pr1.git" \
@@ -520,15 +534,16 @@ check_eq "fork --reset reloaded plugins" yes \
 out=$("$DIVERGED" --json test.reset-fork)
 check_eq "fork --reset leaves plugin completely in sync" "[]" "$out"
 
-# Local-commits-only clone: --reset drops local commits and tracks origin cleanly.
+# Local-commits-only clone: --reset --commit drops local commits and tracks origin cleanly.
 make_plugin_origin pr2 test.reset-local
 clone_plugin pr2 test.reset-local
 ahead_commits "$OMARCHY_PLUGINS_DIR/test.reset-local" 1 custom
 upstream_commit pr2 "creator fresh" fresh-v2
-"$GRAFT" test.reset-local --reset --yes >/dev/null
-check_eq "local --reset exit 0" 0 "$?"
-check_eq "local --reset moved HEAD to creator tip" "creator fresh" \
-  "$(git -C "$OMARCHY_PLUGINS_DIR/test.reset-local" log -1 --format=%s)"
+pinned_pr2_sha=$(git -C "$WORK/pr2.git" rev-parse HEAD)
+"$GRAFT" test.reset-local --reset --commit "$pinned_pr2_sha" --yes >/dev/null
+check_eq "local --reset --commit exit 0" 0 "$?"
+check_eq "local --reset --commit moved HEAD to exact SHA" "$pinned_pr2_sha" \
+  "$(git -C "$OMARCHY_PLUGINS_DIR/test.reset-local" rev-parse HEAD)"
 out=$("$DIVERGED" --json test.reset-local)
 check_eq "local --reset leaves plugin in sync" "[]" "$out"
 
@@ -603,10 +618,12 @@ if command -v script >/dev/null 2>&1; then
   check_eq "single customized plugin omits Update all entry" no \
     "$(grep -q '^Update all ' <<<"$menu_single" && echo yes || echo no)"
 
-  # Switch back to original plugin via interactive submenu (index 0 -> index 1).
-  printf '0\n1\n' >"$FAKE_GUM_QUEUE"
+  # Switch back to original plugin via interactive submenu:
+  #   main menu 0 (test.ten) -> submenu 1 (Switch back to original plugin) ->
+  #   snapshot picker 2 (Reset to reviewed creator commit)
+  printf '0\n1\n2\n' >"$FAKE_GUM_QUEUE"
   script -qec "$GRAFT" "$WORK/chooser-typescript-reset" </dev/null >/dev/null
-  check_eq "submenu switch-back reset test.ten to creator tip" "upstream single tick" \
+  check_eq "submenu switch-back reset test.ten to reviewed creator commit" "upstream single tick" \
     "$(git -C "$W3/test.ten" log -1 --format=%s)"
 
   # Paused rebase must appear in chooser even when incoming == 0!
@@ -736,12 +753,14 @@ ED
   check_eq "interactive conflict: cancel cleared rebase" false \
     "$([[ -d $W4/test.c4/.git/rebase-merge ]] && echo true || echo false)"
 
-  # 5) Switch back to original plugin right from conflict menu (conflict menu index 6)
+  # 5) Switch back to original plugin right from conflict menu:
+  #   conflict menu 6 (Switch back) -> snapshot picker 0 (Reset to already-installed base — no new upstream code!)
   setup_conflict_plugin pc5 test.c5
-  printf '6\n' >"$FAKE_GUM_QUEUE"
+  base_pc5_sha=$(git -C "$W4/test.c5" rev-parse HEAD~1)
+  printf '6\n0\n' >"$FAKE_GUM_QUEUE"
   script -qec "$GRAFT test.c5" "$WORK/conflict-reset.ts" </dev/null >/dev/null
-  check_eq "interactive conflict: switch back reset to creator tip" "creator rewrite" \
-    "$(git -C "$W4/test.c5" log -1 --format=%s)"
+  check_eq "interactive conflict: switch back restored already-installed base snapshot" "$base_pc5_sha" \
+    "$(git -C "$W4/test.c5" rev-parse HEAD)"
   check_eq "interactive conflict: switch back removed upstream remote" no \
     "$(git -C "$W4/test.c5" remote get-url upstream >/dev/null 2>&1 && echo yes || echo no)"
 
