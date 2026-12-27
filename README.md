@@ -147,7 +147,7 @@ rm -rf ~/.local/lib/omarchy-plugin-graft
 
 ## License
 
-[MIT](LICENSE) © Tom Martin
+[MIT](LICENSE) © Tyler Martin
 
 ## Handling update conflicts
 
