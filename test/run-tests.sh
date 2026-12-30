@@ -48,6 +48,7 @@ choose)
   fi
   ;;
 confirm)
+  [[ -n ${FAKE_GUM_CONFIRM_LOG:-} ]] && printf '%s\n' "$*" >>"$FAKE_GUM_CONFIRM_LOG"
   [[ ${FAKE_GUM_CONFIRM:-yes} == yes ]] && exit 0 || exit 1
   ;;
 input)
@@ -111,6 +112,7 @@ export FAKE_GH_DIR="$WORK/gh"
 export FAKE_UPDATE_LOG="$WORK/update-stub.log"
 export FAKE_SHELL_LOG="$WORK/shell-stub.log"
 export FAKE_AGENT_LOG="$WORK/agent-stub.log"
+export FAKE_GUM_CONFIRM_LOG="$WORK/confirm-stub.log"
 
 DIVERGED="$ROOT/bin/omarchy-plugin-diverged"
 GRAFT="$ROOT/bin/omarchy-plugin-graft"
@@ -337,7 +339,7 @@ check_eq "self-upstream routed to native update" yes \
 check_eq "native update fast-forwarded past self-upstream" "upstream self tick" \
   "$(git -C "$OMARCHY_PLUGINS_DIR/test.fifteen" log -1 --format=%s)"
 
-echo "== graft: rebased commits are pushed to the fork (even with stale origin ref) =="
+echo "== graft: explicit publication consent & push destination verification =="
 make_fork_clone p17 test.seventeen
 ahead_commits "$OMARCHY_PLUGINS_DIR/test.seventeen" 1 fork-local
 # Simulate the fork having moved on GitHub without a local 'git fetch origin'
@@ -356,14 +358,48 @@ git clone -q "$WORK/fork-p17.git" "$WORK/tmpfork"
 )
 rm -rf "$WORK/tmpfork"
 upstream_commit p17 "upstream push tick" push-line
+
+# 1) Global --yes MUST NOT auto-publish to any remote without explicit --push-to!
 out=$("$GRAFT" test.seventeen --yes 2>&1)
-check_eq "push graft exit 0" 0 "$?"
+check_eq "graft --yes exit 0 without auto-publishing" 0 "$?"
+check_eq "graft --yes did NOT auto-push to fork" "stale fork tip" \
+  "$(git -C "$WORK/fork-p17.git" log -1 --format=%s)"
+check_eq "graft --yes noted --yes does not auto-publish" yes \
+  "$(grep -q 'does not auto-publish' <<<"$out" && echo yes)"
+
+# 2) Mismatched --push-to URL MUST be refused!
+upstream_commit p17 "upstream push tick 2" push-line-2
+out=$("$GRAFT" test.seventeen --yes --push-to "https://example.invalid/wrong.git" 2>&1)
+check_eq "mismatched --push-to exits 1" 1 "$?"
+check_eq "mismatched --push-to did not push to fork" "stale fork tip" \
+  "$(git -C "$WORK/fork-p17.git" log -1 --format=%s)"
+
+# 3) Hidden remote.origin.pushurl override differing from fetch URL MUST be refused!
+upstream_commit p17 "upstream push tick 3" push-line-3
+git -C "$OMARCHY_PLUGINS_DIR/test.seventeen" remote set-url --push origin "$WORK/hijack.git"
+out=$("$GRAFT" test.seventeen --yes --push-to "$WORK/hijack.git" 2>&1)
+check_eq "mismatched pushurl exits 1" 1 "$?"
+check_eq "mismatched pushurl refused with clear message" yes \
+  "$(grep -q 'differs from fetch URL' <<<"$out" && echo yes)"
+git -C "$OMARCHY_PLUGINS_DIR/test.seventeen" remote set-url --push origin "$WORK/fork-p17.git"
+
+# 4) Multiple push URLs on origin MUST be refused!
+upstream_commit p17 "upstream push tick 4" push-line-4
+git -C "$OMARCHY_PLUGINS_DIR/test.seventeen" remote set-url --add --push origin "$WORK/extra-push.git"
+out=$("$GRAFT" test.seventeen --yes --push-to "$WORK/fork-p17.git" 2>&1)
+check_eq "multiple push URLs refused" 1 "$?"
+git -C "$OMARCHY_PLUGINS_DIR/test.seventeen" remote set-url --delete --push origin "$WORK/extra-push.git"
+
+# 5) Exact verified --push-to succeeds (even with stale origin ref) and reports the exact destination URL!
+upstream_commit p17 "upstream push tick 5" push-line-5
+out=$("$GRAFT" test.seventeen --yes --push-to "$WORK/fork-p17.git" 2>&1)
+check_eq "explicit --push-to graft exit 0" 0 "$?"
 check_eq "fork received the rebased commit despite stale origin ref" "fork-local 1" \
   "$(git -C "$WORK/fork-p17.git" log -1 --format=%s)"
 check_eq "push summary reported" yes \
   "$(grep -q 'graft done for test.seventeen' <<<"$out" && echo yes)"
-check_eq "push confirmation printed" yes \
-  "$(grep -q 'Pushed to your GitHub fork' <<<"$out" && echo yes)"
+check_eq "push confirmation printed exact destination URL" yes \
+  "$(grep -qF "to $WORK/fork-p17.git (branch main)." <<<"$out" && echo yes)"
 
 echo "== graft: rebase replay =="
 make_plugin_origin p5 test.five
@@ -418,11 +454,11 @@ out=$("$DIVERGED" --json test.six)
 check_eq "paused rebase flagged in survey" true "$(jq -r '.[0].rebaseInProgress' <<<"$out")"
 echo both >"$OMARCHY_PLUGINS_DIR/test.six/sub/Service.qml"
 git -C "$OMARCHY_PLUGINS_DIR/test.six" add sub/Service.qml
-GIT_EDITOR=false "$GRAFT" test.six --yes >/dev/null
+GIT_EDITOR=false "$GRAFT" test.six --yes --push-to "$WORK/fork-p6.git" >/dev/null
 check_eq "resume exits 0 under GIT_EDITOR=false" 0 "$?"
 check_eq "conflict resolution kept" "both" "$(cat "$OMARCHY_PLUGINS_DIR/test.six/sub/Service.qml")"
 check_eq "post-resume rebase cleared" false "$([[ -d $OMARCHY_PLUGINS_DIR/test.six/.git/rebase-merge ]] && echo true || echo false)"
-check_eq "post-resume pushed resolved commit to fork" "local edits service" "$(git -C "$WORK/fork-p6.git" log -1 --format=%s)"
+check_eq "post-resume pushed resolved commit to explicit --push-to fork" "local edits service" "$(git -C "$WORK/fork-p6.git" log -1 --format=%s)"
 out=$("$DIVERGED" --json test.six)
 check_eq "post-resume survey empty" "[]" "$out"
 
@@ -804,7 +840,8 @@ ED
     "$("$DIVERGED" --json test.dirty1)"
 
   # 2) Unforked plugin with BOTH uncommitted local edits AND waiting creator updates:
-  #    chooser surfaces both, saves the local edit, and merges the creator update right away.
+  #    chooser surfaces both; saving local edits stays strictly local (no auto-merge/push),
+  #    and a subsequent graft merges cleanly.
   make_plugin_origin pd2 test.dirty2
   git clone -q "$WORK/pd2.git" "$W5/test.dirty2"
   git -C "$W5/test.dirty2" config user.email t@t
@@ -819,19 +856,26 @@ ED
     "$(grep -q '1 creator update · uncommitted edits' <<<"$dirty_main_menu" && echo yes)"
 
   printf '0\n0\n' >"$FAKE_GUM_QUEUE"
-  FAKE_GUM_INPUT="my custom note" script -qec "$GRAFT" "$WORK/dirty-save-graft.ts" </dev/null >/dev/null
-  check_eq "save+graft: local commit replayed on top" "my custom note" \
+  FAKE_GUM_INPUT="my custom note" script -qec "$GRAFT" "$WORK/dirty-save-only.ts" </dev/null >/dev/null
+  check_eq "save local changes (dirty+incoming): committed locally" "my custom note" \
     "$(git -C "$W5/test.dirty2" log -1 --format=%s)"
-  check_eq "save+graft: creator update integrated underneath" "creator update while dirty" \
-    "$(git -C "$W5/test.dirty2" log --format=%s -2 | tail -1)"
-  check_eq "save+graft: creator file updated" "creator-v2" \
+  check_eq "save local changes (dirty+incoming): did not auto-merge upstream yet" "base" \
     "$(cat "$W5/test.dirty2/sub/Service.qml")"
-  check_eq "save+graft: local file preserved" "my-extra" \
+  # Subsequent graft merges the waiting creator update cleanly on top.
+  printf '0\n0\n' >"$FAKE_GUM_QUEUE"
+  script -qec "$GRAFT" "$WORK/dirty-then-graft.ts" </dev/null >/dev/null
+  check_eq "subsequent graft: local commit replayed on top" "my custom note" \
+    "$(git -C "$W5/test.dirty2" log -1 --format=%s)"
+  check_eq "subsequent graft: creator update integrated underneath" "creator update while dirty" \
+    "$(git -C "$W5/test.dirty2" log --format=%s -2 | tail -1)"
+  check_eq "subsequent graft: creator file updated" "creator-v2" \
+    "$(cat "$W5/test.dirty2/sub/Service.qml")"
+  check_eq "subsequent graft: local file preserved" "my-extra" \
     "$(cat "$W5/test.dirty2/sub/custom.txt")"
-  check_eq "save+graft: plugin is clean in diverged survey" "[]" \
+  check_eq "subsequent graft: plugin is clean in diverged survey" "[]" \
     "$("$DIVERGED" --json test.dirty2)"
 
-  # 3) Forked plugin with uncommitted edits only: saving also pushes to the user's fork.
+  # 3) Forked plugin with uncommitted edits: saving MUST stay strictly local and NEVER publish!
   make_plugin_origin pd3 test.dirty3
   git clone -q "$WORK/pd3.git" "$W5/test.dirty3"
   git -C "$W5/test.dirty3" config user.email t@t
@@ -841,11 +885,23 @@ ED
   git -C "$W5/test.dirty3" remote add origin "$WORK/fork-pd3.git"
   git -C "$W5/test.dirty3" fetch -q origin
   echo "fork-edit" >"$W5/test.dirty3/sub/fork-only.txt"
+  : >"$FAKE_GUM_CONFIRM_LOG"
   printf '0\n0\n' >"$FAKE_GUM_QUEUE"
   FAKE_GUM_INPUT="fork local edit" script -qec "$GRAFT" "$WORK/dirty-fork-save.ts" </dev/null >/dev/null
   check_eq "save local changes (fork): committed locally" "fork local edit" \
     "$(git -C "$W5/test.dirty3" log -1 --format=%s)"
-  check_eq "save local changes (fork): pushed to fork" "fork local edit" \
+  check_eq "save local changes (fork): NEVER pushed to fork" "base" \
+    "$(git -C "$WORK/fork-pd3.git" log -1 --format=%s)"
+  check_eq "save local changes (fork): did not prompt to push" no \
+    "$(grep -q 'Push ' "$FAKE_GUM_CONFIRM_LOG" && echo yes || echo no)"
+
+  # 4) Interactive graft with --yes STILL prompts explicitly with the verified push destination!
+  upstream_commit pd3 "creator update for explicit publish check" "creator-v3"
+  : >"$FAKE_GUM_CONFIRM_LOG"
+  FAKE_GUM_CONFIRM=no script -qec "$GRAFT test.dirty3 --yes" "$WORK/publish-decline.ts" </dev/null >/dev/null
+  check_eq "interactive --yes still prompted explicitly with exact verified push URL" yes \
+    "$(grep -qF "to $WORK/fork-pd3.git (branch main)?" "$FAKE_GUM_CONFIRM_LOG" && echo yes)"
+  check_eq "declining interactive publish consent left fork untouched" "base" \
     "$(git -C "$WORK/fork-pd3.git" log -1 --format=%s)"
 
   export OMARCHY_PLUGINS_DIR="$W3"
@@ -875,13 +931,36 @@ check_eq "unknown plugin refused" 1 "$?"
 check_eq "already-forked plugin refused" 1 "$?"
 export OMARCHY_PLUGINS_DIR="$WORK/plugins"
 
-echo "== fork: URL parser =="
-eval "$(sed -n '/^github_repo_of_url()/,/^}/p' "$FORK")"
+echo "== fork: URL parser & push destination verification =="
+# shellcheck source=../lib/omarchy-plugin-graft-common.sh
+source "$ROOT/lib/omarchy-plugin-graft-common.sh"
 check_eq "https url" "TMartinPPC/plugin" "$(github_repo_of_url "https://github.com/TMartinPPC/plugin.git")"
 check_eq "https url no suffix" "bjarneo/plugin" "$(github_repo_of_url "https://github.com/bjarneo/plugin")"
 check_eq "ssh url" "bjarneo/plugin" "$(github_repo_of_url "git@github.com:bjarneo/plugin.git")"
 check_eq "ssh:// url" "Somnius/Plugin" "$(github_repo_of_url "ssh://git@github.com/Somnius/Plugin")"
 check_eq "non-github rejected" "" "$(github_repo_of_url "https://gitlab.com/foo/bar.git" 2>/dev/null || echo "")"
+
+# Verify GitHub push destination checks (fork parent match, push permission).
+make_plugin_origin pgh test.ghverify
+WGH="$WORK/plugins-gh"
+mkdir -p "$WGH"
+git clone -q "$WORK/pgh.git" "$WGH/test.ghverify"
+git -C "$WGH/test.ghverify" remote set-url origin "https://github.com/FakeUser/my-fork.git"
+git -C "$WGH/test.ghverify" remote add upstream "https://github.com/RealCreator/my-fork.git"
+
+printf 'true\tRealCreator/my-fork\ttrue\n' >"$WORK/gh/FakeUser_my-fork"
+verify_push_destination "$WGH/test.ghverify"
+check_eq "verify_push_destination accepts verified GitHub fork" 0 "$?"
+check_eq "verify_push_destination labels verified GitHub fork" \
+  "https://github.com/FakeUser/my-fork.git (verified GitHub fork)" "$VERIFIED_PUSH_DESC"
+
+printf 'true\tOtherOwner/other-repo\ttrue\n' >"$WORK/gh/FakeUser_my-fork"
+verify_push_destination "$WGH/test.ghverify"
+check_eq "verify_push_destination rejects GitHub fork with wrong parent" 1 "$?"
+
+printf 'true\tRealCreator/my-fork\tfalse\n' >"$WORK/gh/FakeUser_my-fork"
+verify_push_destination "$WGH/test.ghverify"
+check_eq "verify_push_destination rejects GitHub repo without push access" 1 "$?"
 
 echo "== fork wizard: auto-detected GitHub fork =="
 make_plugin_origin pb test.eleven

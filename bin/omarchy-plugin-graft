@@ -45,6 +45,7 @@ PLUGINS_DIR="${OMARCHY_PLUGINS_DIR:-$HOME/.config/omarchy/plugins}"
 ASSUME_YES=0
 RESET_MODE=0
 RESET_COMMIT=""
+PUSH_TARGET_URL=""
 GRAFTED_ANY=0
 LAST_GRAFT_CHANGED=0
 LAST_GRAFT_REBASED=0
@@ -888,15 +889,49 @@ graft_one() {
   finish "$dir" "$id" "graft" "$up" "$pre_head" "$onto_sha"
 }
 
+# Require separate, explicit publication consent identifying the exact verified
+# push destination. Global --yes MUST NEVER bypass publication consent:
+#   - Interactive runs always prompt via gum confirm (--default=false) naming
+#     the exact verified push URL and branch.
+#   - Non-interactive runs only publish when --push-to <exact-verified-url> is
+#     explicitly provided and matches the verified destination.
+# Return codes: 0=approved, 1=user declined, 2=non-interactive without --push-to,
+#               3=--push-to mismatch.
+confirm_publish() {
+  local push_url="$1" branch="$2" label="$3"
+  if [[ -n $PUSH_TARGET_URL ]]; then
+    if [[ $PUSH_TARGET_URL != "$push_url" ]]; then
+      echo "omarchy-plugin-graft: --push-to ($PUSH_TARGET_URL) does not match verified push destination ($push_url); refusing to push" >&2
+      return 3
+    fi
+    return 0
+  fi
+  if interactive; then
+    gum confirm --default=false "Push $label to $push_url (branch $branch)?"
+    return $?
+  fi
+  return 2
+}
+
 push_to_fork() {
-  # Only offer after a successful graft when on a real branch and the fork is
-  # behind HEAD. Refresh origin/$branch first so --force-with-lease compares
-  # against the fork's real remote tip instead of failing with "(stale info)".
-  local dir="$1" branch ahead label err
+  # Only offer after a successful graft when on a real branch and the remote
+  # is behind HEAD. Verify the exact push destination first and require
+  # separate explicit consent naming that destination — global --yes never
+  # auto-publishes.
+  local dir="$1" branch ahead label err push_url push_desc rc_c
   has_real_upstream "$dir" || return 0
   in_rebase "$dir" && return 0
   branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null) || return 0
   [[ $branch != HEAD ]] || return 0
+
+  if ! verify_push_destination "$dir"; then
+    echo >&2
+    echo "Refusing automatic push: $VERIFIED_PUSH_ERR" >&2
+    [[ -n $PUSH_TARGET_URL ]] && return 1
+    return 0
+  fi
+  push_url="$VERIFIED_PUSH_URL"
+  push_desc="$VERIFIED_PUSH_DESC"
 
   git -C "$dir" fetch --quiet origin "$branch" 2>/dev/null || true
 
@@ -912,19 +947,38 @@ push_to_fork() {
   else
     label="$(plural "$ahead" "commit" "commits")"
   fi
+
   echo
-  confirm "Push $label to your GitHub fork (origin/$branch)?" || {
-    echo "Skipped pushing to fork. Push anytime with:"
+  echo "Ready to publish $label:"
+  echo "  Push destination: $push_desc"
+  echo "  Branch:           $branch"
+  if git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+    git -C "$dir" log --oneline "refs/remotes/origin/$branch..HEAD" 2>/dev/null | head -10 | sed 's/^/    /'
+  else
+    git -C "$dir" log --oneline -10 HEAD 2>/dev/null | sed 's/^/    /'
+  fi
+
+  rc_c=0
+  confirm_publish "$push_url" "$branch" "$label" || rc_c=$?
+  if (( rc_c == 3 )); then
+    return 1
+  elif (( rc_c == 2 )); then
+    echo "Not pushed automatically (--yes does not auto-publish). To publish to $push_url (branch $branch), run:"
     echo "  git -C $dir fetch origin $branch && git -C $dir push --force-with-lease origin HEAD:$branch"
     return 0
-  }
+  elif (( rc_c != 0 )); then
+    echo "Skipped pushing to $push_url. Push anytime with:"
+    echo "  git -C $dir fetch origin $branch && git -C $dir push --force-with-lease origin HEAD:$branch"
+    return 0
+  fi
+
   if err=$(git -C "$dir" push --quiet --force-with-lease origin "HEAD:$branch" 2>&1); then
-    echo "✓ Pushed to your GitHub fork (origin/$branch)."
+    echo "✓ Pushed $label to $push_url (branch $branch)."
     return 0
   fi
 
   # The graft itself succeeded; a failed push is a warning, not a failure.
-  echo "Could not push to your fork (origin/$branch):" >&2
+  echo "Could not push to $push_url (branch $branch):" >&2
   [[ -n $err ]] && sed 's/^/  /' <<<"$err" >&2
   echo "Your local plugin is updated and ready; retry pushing anytime with:" >&2
   echo "  git -C $dir fetch origin $branch && git -C $dir push --force-with-lease origin HEAD:$branch" >&2
@@ -952,13 +1006,22 @@ while (( $# > 0 )); do
     RESET_COMMIT="${1#--commit=}"
     shift
     ;;
+  --push-to)
+    (( $# >= 2 )) || fail "--push-to requires a verified push destination URL"
+    PUSH_TARGET_URL="$2"
+    shift 2
+    ;;
+  --push-to=*)
+    PUSH_TARGET_URL="${1#--push-to=}"
+    shift
+    ;;
   --all)
     id="--all"
     shift
     ;;
   -h | --help)
     cat <<USAGE
-Usage: omarchy-plugin-graft [id | --all] [--yes]
+Usage: omarchy-plugin-graft [id | --all] [--yes] [--push-to <url>]
        omarchy-plugin-graft <id> --reset [--commit <40-char-sha>] [--yes]
 
 Brings creator updates into a plugin you have customized:
@@ -966,8 +1029,10 @@ Brings creator updates into a plugin you have customized:
     'omarchy plugin update')
   - custom commits: replays them on top of the creator's latest updates;
     if a conflict occurs, resolve it and re-run (or cancel/switch back)
-  - fork setup (upstream remote): offers to push updated commits back to
-    your GitHub fork after merging
+  - fork setup (upstream remote): verifies the push destination URL and asks
+    for separate explicit confirmation before pushing replayed commits
+    (global --yes never auto-publishes; pass --push-to <verified-url> for
+    non-interactive publication to that exact destination)
   - --reset: discards custom local changes and switches the plugin back to an
     exact verified creator commit (your GitHub fork is not deleted). In
     interactive mode you review and pick the exact snapshot (the already-
@@ -1075,6 +1140,9 @@ build_display_labels() {
 
 if [[ -n $RESET_COMMIT && $RESET_MODE -eq 0 ]]; then
   fail "--commit can only be used with --reset"
+fi
+if [[ -n $PUSH_TARGET_URL && $RESET_MODE -ne 0 ]]; then
+  fail "--push-to cannot be used with --reset"
 fi
 
 if [[ -n $id ]]; then
@@ -1454,24 +1522,14 @@ for i in "${!targets[@]}"; do
     fi
     ;;
   commit)
+    # Local save stays strictly local: never merge or publish to any remote.
     if commit_local_changes "$t"; then
       if (( LAST_COMMIT_SAVED )); then
         inc_after=${target_incoming[i]:-0}
         if (( inc_after > 0 )); then
-          echo
-          if confirm "Merge $(plural "$inc_after" "creator update" "creator updates") onto your saved changes now?"; then
-            if graft_one "$t"; then
-              if (( LAST_GRAFT_CHANGED )); then
-                push_to_fork "$PLUGINS_DIR/$t" || rc=1
-              fi
-            else
-              rc=1
-            fi
-          elif has_real_upstream "$PLUGINS_DIR/$t"; then
-            push_to_fork "$PLUGINS_DIR/$t" || rc=1
-          fi
+          echo "Your changes are saved locally. Run 'omarchy-plugin-graft' again to merge $(plural "$inc_after" "waiting creator update" "waiting creator updates")."
         elif has_real_upstream "$PLUGINS_DIR/$t"; then
-          push_to_fork "$PLUGINS_DIR/$t" || rc=1
+          echo "Your changes are saved locally (nothing was pushed to any remote)."
         else
           echo "Graft will keep your saved changes on top of future creator updates (run 'omarchy-plugin-fork' anytime to back them up to GitHub)."
         fi

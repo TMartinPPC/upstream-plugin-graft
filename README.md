@@ -32,15 +32,19 @@ after graft: A---B---E---F (upstream 1.4)
     `--fetch` it is purely local and sees upstream tips only as of the last
     graft; `--fetch` refreshes each graft-relevant plugin's tip first (what
     the bar widget uses, so "nothing waiting" is trustworthy).
-  - `omarchy-plugin-graft [id | --all] [--reset [--commit <40-char-sha>]] [--yes]` — fetch the creator's
+  - `omarchy-plugin-graft [id | --all] [--yes] [--push-to <url>] [--reset [--commit <40-char-sha>]]` — fetch the creator's
     default-branch tip, review what's incoming, then:
     - no local commits? behaves exactly like `omarchy plugin update`
       (review + confirm + `--ff-only`)
     - local commits? rebases them onto the upstream tip; a conflict pauses
       the rebase — resolve, `git add`, and re-run to continue (or cancel /
       switch back to the original plugin from the menu)
-    - fork setups (`upstream` remote, see below): offers to force-with-lease
-      push replayed commits back to your fork after grafting
+    - fork setups (`upstream` remote, see below): after grafting, verifies
+      the exact push destination URL (single push URL matching fetch URL,
+      safe scheme, distinct from upstream, and GitHub fork/access check when
+      `gh` is signed in), displays it, and asks for separate explicit
+      confirmation before force-with-lease pushing. Global `--yes` never
+      auto-publishes; non-interactive publication requires `--push-to <verified-url>`.
     - `--reset`: discards local custom changes and switches the plugin back
       to an exact, verified creator commit (your GitHub fork is not deleted).
       Interactively you review and choose between the already-installed local
@@ -50,15 +54,17 @@ after graft: A---B---E---F (upstream 1.4)
       once any update lands and refreshes the bar badge via `ShellIpc`
     - run with no id for a plain-English interactive menu grouped by
       customized plugins (with per-plugin actions to save/commit uncommitted
-      local edits and immediately merge waiting creator updates, merge creator
-      updates onto saved changes, resume/cancel a paused conflict, view
-      uncommitted edits, or switch back to the original plugin), unmodified
-      plugin updates, and fork management
+      local edits locally without publishing, merge creator updates onto saved
+      changes, resume/cancel a paused conflict, view uncommitted edits, or
+      switch back to the original plugin), unmodified plugin updates, and fork
+      management
   - `omarchy-plugin-fork [id] [--yes]` — setup wizard (no id) or one-shot
     GitHub fork (`<id>`): `gh repo fork --remote` forks the origin, renames
-    `origin` → `upstream`, points `origin` at your fork, and offers to push
-    your local commits. Then vanilla `omarchy plugin update` works again
-    (against your fork) and graft keeps tracking the creator.
+    `origin` → `upstream`, points `origin` at your fork, verifies the push
+    destination URL, and asks for separate explicit confirmation before
+    pushing your local commits (never auto-published by `--yes`). Then vanilla
+    `omarchy plugin update` works again (against your fork) and graft keeps
+    tracking the creator.
 - Root plugin files (`manifest.json`, `BarWidget.qml`, `i18n/`) — the Omarchy
   4.6 bar widget (`io.github.tmartinppc.plugin-graft`): a badge showing how
   many plugins need upstream sync, hidden when everything is in sync. Left

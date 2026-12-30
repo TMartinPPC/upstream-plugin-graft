@@ -68,17 +68,6 @@ confirm() {
   fi
 }
 
-# "https://github.com/OWNER/REPO.git" | "git@github.com:OWNER/REPO.git" |
-# "ssh://git@github.com/OWNER/REPO" -> "OWNER/REPO" (empty on no match).
-github_repo_of_url() {
-  local url="${1%.git}"
-  if [[ $url =~ github\.com[:/]+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$ ]]; then
-    echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
-    return 0
-  fi
-  return 1
-}
-
 # Prints "1<TAB>PARENT" when the repo is a GitHub fork, "0<TAB>" otherwise.
 gh_repo_parent() {
   gh api "repos/$1" --jq 'if .fork then "1\t" + (.parent.full_name // "") else "0\t" end' 2>/dev/null
@@ -151,11 +140,28 @@ fork_one() {
   git -C "$dir" remote -v
 
   echo
-  if confirm "Push your local commits to your GitHub fork now?"; then
-    git -C "$dir" push -u origin HEAD ||
-      fail "push to the fork failed; run 'git push -u origin HEAD' in $dir"
+  local branch push_url push_desc
+  branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)
+  if ! verify_push_destination "$dir"; then
+    echo "Not pushing automatically: $VERIFIED_PUSH_ERR" >&2
+    echo "Inspect 'git -C $dir remote -v' and push manually when ready." >&2
   else
-    echo "Not pushed; run 'git push -u origin HEAD' in $dir when ready."
+    push_url="$VERIFIED_PUSH_URL"
+    push_desc="$VERIFIED_PUSH_DESC"
+    echo "Push destination: $push_desc"
+    echo "Branch:           $branch"
+    # Global --yes must never skip separate explicit publication consent.
+    if interactive; then
+      if gum confirm --default=false "Push local commits to $push_url (branch $branch)?"; then
+        git -C "$dir" push -u origin HEAD ||
+          fail "push to $push_url failed; run 'git push -u origin HEAD' in $dir"
+      else
+        echo "Not pushed; run 'git push -u origin HEAD' in $dir when ready."
+      fi
+    else
+      echo "Not pushed automatically (--yes does not auto-publish). Push explicitly to $push_url (branch $branch) with:"
+      echo "  git -C $dir push -u origin HEAD"
+    fi
   fi
 
   refresh_graft_widget
