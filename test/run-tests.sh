@@ -620,8 +620,8 @@ if command -v script >/dev/null 2>&1; then
 
   # Switch back to original plugin via interactive submenu:
   #   main menu 0 (test.ten) -> submenu 1 (Switch back to original plugin) ->
-  #   snapshot picker 2 (Reset to reviewed creator commit)
-  printf '0\n1\n2\n' >"$FAKE_GUM_QUEUE"
+  #   restore menu 0 (Remove my changes & update to creator's latest version)
+  printf '0\n1\n0\n' >"$FAKE_GUM_QUEUE"
   script -qec "$GRAFT" "$WORK/chooser-typescript-reset" </dev/null >/dev/null
   check_eq "submenu switch-back reset test.ten to reviewed creator commit" "upstream single tick" \
     "$(git -C "$W3/test.ten" log -1 --format=%s)"
@@ -754,10 +754,10 @@ ED
     "$([[ -d $W4/test.c4/.git/rebase-merge ]] && echo true || echo false)"
 
   # 5) Switch back to original plugin right from conflict menu:
-  #   conflict menu 6 (Switch back) -> snapshot picker 0 (Reset to already-installed base — no new upstream code!)
+  #   conflict menu 6 (Switch back) -> restore menu 1 (Remove my changes — restore creator's version before my edits)
   setup_conflict_plugin pc5 test.c5
   base_pc5_sha=$(git -C "$W4/test.c5" rev-parse HEAD~1)
-  printf '6\n0\n' >"$FAKE_GUM_QUEUE"
+  printf '6\n1\n' >"$FAKE_GUM_QUEUE"
   script -qec "$GRAFT test.c5" "$WORK/conflict-reset.ts" </dev/null >/dev/null
   check_eq "interactive conflict: switch back restored already-installed base snapshot" "$base_pc5_sha" \
     "$(git -C "$W4/test.c5" rev-parse HEAD)"

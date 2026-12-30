@@ -625,13 +625,13 @@ reset_to_original() {
         echo "  • Discards local commits and uncommitted edits in $dir."
       fi
       if [[ -n $base_sha ]]; then
-        echo "  Already-installed base: $base_sha"
+        echo "  Creator's version before your edits: $base_sha"
         echo "    $(git -C "$dir" show -s --format='%ad %an — %s' --date=short "$base_sha" 2>/dev/null || true)"
       fi
       if [[ -n $remote_sha && $remote_sha != "$base_sha" ]]; then
-        echo "  Creator latest commit:  $remote_sha"
+        echo "  Creator's latest version:            $remote_sha"
         echo "    $(git -C "$dir" show -s --format='%ad %an — %s' --date=short "$remote_sha" 2>/dev/null || true)"
-        echo "  New upstream commits since base:"
+        echo "  Updates from creator since your edits:"
         git -C "$dir" log --oneline "${base_sha:-$orig_head}..$remote_sha" 2>/dev/null | head -20 | sed 's/^/    /'
       fi
       echo
@@ -641,24 +641,26 @@ reset_to_original() {
 
       local -a rmenu=()
       local -a ractions=()
-      if [[ -n $base_sha ]]; then
-        rmenu+=("Reset to already-installed base (${base_sha:0:12}) — no new upstream code")
-        ractions+=(use_base)
-      fi
       if [[ -n $remote_sha && $remote_sha != "$base_sha" ]]; then
-        rmenu+=("Inspect full diff of creator commit (${remote_sha:0:12})")
-        ractions+=(diff_remote)
-        rmenu+=("Reset to reviewed creator commit (${remote_sha:0:12})")
+        rmenu+=("Remove my changes & update to creator's latest version (${remote_sha:0:7})")
         ractions+=(use_remote)
+        if [[ -n $base_sha ]]; then
+          rmenu+=("Remove my changes (restore creator's version before my edits, ${base_sha:0:7})")
+          ractions+=(use_base)
+        fi
+        rmenu+=("Preview the code changes first")
+        ractions+=(diff_remote)
       elif [[ -n $base_sha ]]; then
-        rmenu+=("Inspect full diff vs base (${base_sha:0:12})")
+        rmenu+=("Remove my changes (restore creator's version, ${base_sha:0:7})")
+        ractions+=(use_base)
+        rmenu+=("Preview the code changes first")
         ractions+=(diff_base)
       fi
       rmenu+=("Cancel")
       ractions+=(cancel)
 
       local rchoice ract=""
-      rchoice=$(printf '%s\n' "${rmenu[@]}" | gum choose --header "Select the exact snapshot to restore for $label:") || {
+      rchoice=$(printf '%s\n' "${rmenu[@]}" | gum choose --header "How would you like to restore $label?") || {
         echo "Cancelled; $label was not changed."
         return 0
       }
