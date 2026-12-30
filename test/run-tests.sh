@@ -772,6 +772,82 @@ ED
   check_eq "interactive conflict: leave paused stays in rebase" true \
     "$([[ -d $W4/test.c6/.git/rebase-merge ]] && echo true || echo false)"
 
+  echo "== graft: interactive save (commit) local changes (pseudo-tty) =="
+  W5="$WORK/plugins-w5"
+  mkdir -p "$W5"
+  export OMARCHY_PLUGINS_DIR="$W5"
+
+  # 1) Unforked plugin with uncommitted edits only: empty description cancels safely,
+  #    non-empty description stages & commits everything cleanly.
+  make_plugin_origin pd1 test.dirty1
+  git clone -q "$WORK/pd1.git" "$W5/test.dirty1"
+  git -C "$W5/test.dirty1" config user.email t@t
+  git -C "$W5/test.dirty1" config user.name T
+  echo "my-note" >"$W5/test.dirty1/sub/note.txt"
+  printf '0\n0\n' >"$FAKE_GUM_QUEUE"
+  FAKE_GUM_INPUT="" script -qec "$GRAFT" "$WORK/dirty-cancel.ts" </dev/null >/dev/null
+  check_eq "save local changes: empty message leaves HEAD untouched" "base" \
+    "$(git -C "$W5/test.dirty1" log -1 --format=%s)"
+  check_eq "save local changes: empty message leaves file uncommitted" yes \
+    "$([[ -n $(git -C "$W5/test.dirty1" status --porcelain) ]] && echo yes || echo no)"
+
+  printf '0\n0\n' >"$FAKE_GUM_QUEUE"
+  FAKE_GUM_INPUT="my local tweak" script -qec "$GRAFT" "$WORK/dirty-save.ts" </dev/null >/dev/null
+  dirty_sub_menu="$(cat "$WORK/chooser-menu")"
+  check_eq "save local changes: submenu offers Save (commit) my local changes" yes \
+    "$(grep -q '^Save (commit) my local changes$' <<<"$dirty_sub_menu" && echo yes)"
+  check_eq "save local changes: committed with entered message" "my local tweak" \
+    "$(git -C "$W5/test.dirty1" log -1 --format=%s)"
+  check_eq "save local changes: working tree is clean" "" \
+    "$(git -C "$W5/test.dirty1" status --porcelain)"
+  check_eq "save local changes: plugin is clean in diverged survey" "[]" \
+    "$("$DIVERGED" --json test.dirty1)"
+
+  # 2) Unforked plugin with BOTH uncommitted local edits AND waiting creator updates:
+  #    chooser surfaces both, saves the local edit, and merges the creator update right away.
+  make_plugin_origin pd2 test.dirty2
+  git clone -q "$WORK/pd2.git" "$W5/test.dirty2"
+  git -C "$W5/test.dirty2" config user.email t@t
+  git -C "$W5/test.dirty2" config user.name T
+  echo "my-extra" >"$W5/test.dirty2/sub/custom.txt"
+  upstream_commit pd2 "creator update while dirty" "creator-v2"
+  # Capture main menu first by picking Done (*)
+  printf '*\n' >"$FAKE_GUM_QUEUE"
+  script -qec "$GRAFT" "$WORK/dirty-both-menu.ts" </dev/null >/dev/null
+  dirty_main_menu="$(cat "$WORK/chooser-menu")"
+  check_eq "dirty unforked plugin with creator updates surfaces both in main menu" yes \
+    "$(grep -q '1 creator update · uncommitted edits' <<<"$dirty_main_menu" && echo yes)"
+
+  printf '0\n0\n' >"$FAKE_GUM_QUEUE"
+  FAKE_GUM_INPUT="my custom note" script -qec "$GRAFT" "$WORK/dirty-save-graft.ts" </dev/null >/dev/null
+  check_eq "save+graft: local commit replayed on top" "my custom note" \
+    "$(git -C "$W5/test.dirty2" log -1 --format=%s)"
+  check_eq "save+graft: creator update integrated underneath" "creator update while dirty" \
+    "$(git -C "$W5/test.dirty2" log --format=%s -2 | tail -1)"
+  check_eq "save+graft: creator file updated" "creator-v2" \
+    "$(cat "$W5/test.dirty2/sub/Service.qml")"
+  check_eq "save+graft: local file preserved" "my-extra" \
+    "$(cat "$W5/test.dirty2/sub/custom.txt")"
+  check_eq "save+graft: plugin is clean in diverged survey" "[]" \
+    "$("$DIVERGED" --json test.dirty2)"
+
+  # 3) Forked plugin with uncommitted edits only: saving also pushes to the user's fork.
+  make_plugin_origin pd3 test.dirty3
+  git clone -q "$WORK/pd3.git" "$W5/test.dirty3"
+  git -C "$W5/test.dirty3" config user.email t@t
+  git -C "$W5/test.dirty3" config user.name T
+  git -C "$W5/test.dirty3" remote rename origin upstream
+  git clone -q --bare "$WORK/pd3.git" "$WORK/fork-pd3.git"
+  git -C "$W5/test.dirty3" remote add origin "$WORK/fork-pd3.git"
+  git -C "$W5/test.dirty3" fetch -q origin
+  echo "fork-edit" >"$W5/test.dirty3/sub/fork-only.txt"
+  printf '0\n0\n' >"$FAKE_GUM_QUEUE"
+  FAKE_GUM_INPUT="fork local edit" script -qec "$GRAFT" "$WORK/dirty-fork-save.ts" </dev/null >/dev/null
+  check_eq "save local changes (fork): committed locally" "fork local edit" \
+    "$(git -C "$W5/test.dirty3" log -1 --format=%s)"
+  check_eq "save local changes (fork): pushed to fork" "fork local edit" \
+    "$(git -C "$WORK/fork-pd3.git" log -1 --format=%s)"
+
   export OMARCHY_PLUGINS_DIR="$W3"
   unset FAKE_GUM_QUEUE FAKE_GUM_MENU
 else

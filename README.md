@@ -49,9 +49,11 @@ after graft: A---B---E---F (upstream 1.4)
     - reloads plugins in the running Omarchy shell (`omarchy-shell -q shell reloadPlugins`)
       once any update lands and refreshes the bar badge via `ShellIpc`
     - run with no id for a plain-English interactive menu grouped by
-      customized plugins (with per-plugin actions to merge creator updates,
-      resume/cancel a paused conflict, view uncommitted edits, or switch back
-      to the original plugin), unmodified plugin updates, and fork management
+      customized plugins (with per-plugin actions to save/commit uncommitted
+      local edits and immediately merge waiting creator updates, merge creator
+      updates onto saved changes, resume/cancel a paused conflict, view
+      uncommitted edits, or switch back to the original plugin), unmodified
+      plugin updates, and fork management
   - `omarchy-plugin-fork [id] [--yes]` — setup wizard (no id) or one-shot
     GitHub fork (`<id>`): `gh repo fork --remote` forks the origin, renames
     `origin` → `upstream`, points `origin` at your fork, and offers to push

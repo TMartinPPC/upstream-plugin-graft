@@ -48,6 +48,7 @@ RESET_COMMIT=""
 GRAFTED_ANY=0
 LAST_GRAFT_CHANGED=0
 LAST_GRAFT_REBASED=0
+LAST_COMMIT_SAVED=0
 
 fail() {
   echo "omarchy-plugin-graft: $*" >&2
@@ -747,6 +748,71 @@ reset_to_original() {
   return 0
 }
 
+commit_local_changes() {
+  local id="$1"
+  local dir="$PLUGINS_DIR/$id"
+  local label
+  label=$(plugin_display_name "$dir" "$id")
+  LAST_COMMIT_SAVED=0
+
+  interactive || fail "cannot save local changes non-interactively"
+  [[ -d $dir/.git ]] || fail "plugin '$id' is not a git checkout"
+
+  if ! is_dirty "$dir"; then
+    echo "No uncommitted changes found in $label."
+    return 0
+  fi
+
+  local git_name git_email
+  git_name=$(git -C "$dir" config --get user.name 2>/dev/null || true)
+  git_email=$(git -C "$dir" config --get user.email 2>/dev/null || true)
+  if [[ -z $git_name || -z $git_email ]]; then
+    echo "Cannot save changes yet — git needs your name and email configured first:" >&2
+    echo '  git config --global user.name "Your Name"' >&2
+    echo '  git config --global user.email "you@example.com"' >&2
+    return 1
+  fi
+
+  echo
+  echo "Uncommitted changes in $label ($dir):"
+  git -C "$dir" status -sb || true
+  echo
+
+  local msg=""
+  msg=$(gum input --placeholder "Describe your custom changes" --header "Save local changes in $label:") || {
+    echo "Cancelled; nothing was committed."
+    return 0
+  }
+  msg=$(printf '%s' "$msg" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  if [[ -z $msg ]]; then
+    echo "No description entered; nothing was committed."
+    return 0
+  fi
+
+  confirm "Stage and save all uncommitted changes in $label?" || {
+    echo "Cancelled; nothing was committed."
+    return 0
+  }
+
+  local err
+  if ! err=$(git -C "$dir" add -A 2>&1); then
+    echo "omarchy-plugin-graft: failed to stage changes in '$id':" >&2
+    [[ -n $err ]] && sed 's/^/  /' <<<"$err" >&2
+    return 1
+  fi
+  if ! err=$(printf '%s\n' "$msg" | git -C "$dir" commit --file=- 2>&1); then
+    echo "omarchy-plugin-graft: failed to commit changes in '$id':" >&2
+    [[ -n $err ]] && sed 's/^/  /' <<<"$err" >&2
+    return 1
+  fi
+
+  local new_sha
+  new_sha=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || true)
+  LAST_COMMIT_SAVED=1
+  echo "✓ Saved your local changes in $label (commit $new_sha)."
+  return 0
+}
+
 graft_one() {
   local id="$1"
   local dir="$PLUGINS_DIR/$id"
@@ -927,6 +993,7 @@ done
 
 targets=()
 target_actions=()
+target_incoming=()
 
 # Best existing remote-tracking ref for counting local commits: prefer fetched
 # upstream tracking refs (including upstream/main and upstream/master), fall
@@ -1079,9 +1146,17 @@ else
       check_aheads+=("$NAME_AHEAD")
     else
       if is_dirty "$dir"; then
+        incoming=0
+        if git -C "$dir" fetch --quiet origin HEAD 2>/dev/null; then
+          incoming=$(git -C "$dir" rev-list --count HEAD..FETCH_HEAD 2>/dev/null || echo 0)
+        fi
         graft_ids+=("$name")
-        graft_states+=(dirty)
-        graft_incoming+=(0)
+        if (( incoming > 0 )); then
+          graft_states+=(incoming)
+        else
+          graft_states+=(dirty)
+        fi
+        graft_incoming+=("$incoming")
         graft_ahead+=(0)
         graft_dirty+=(1)
       elif git -C "$dir" fetch --quiet origin HEAD; then
@@ -1288,6 +1363,8 @@ else
         incoming)
           if (( df )); then
             echo "  $(plural "$inc" "creator update" "creator updates") available · has uncommitted local edits"
+            sub_menu+=("Save (commit) my local changes")
+            sub_actions+=(commit)
             sub_menu+=("View uncommitted changes (git status)")
             sub_actions+=(status)
           else
@@ -1314,6 +1391,8 @@ else
           ;;
         dirty)
           echo "  Has uncommitted local edits in $dir"
+          sub_menu+=("Save (commit) my local changes")
+          sub_actions+=(commit)
           sub_menu+=("View uncommitted changes (git status)")
           sub_actions+=(status)
           sub_menu+=("Switch back to original plugin (discard my changes)")
@@ -1346,11 +1425,12 @@ else
           echo
           echo "Directory: $dir"
           git -C "$dir" status -sb || true
-          echo "(Commit or stash these changes to keep them, or choose 'Switch back to original plugin' to discard them.)"
+          echo "(Choose 'Save (commit) my local changes' to keep them, or 'Switch back to original plugin' to discard them.)"
           ;;
-        graft | reset | abort)
+        commit | graft | reset | abort)
           targets=("$pid")
           target_actions=("$sel_action")
+          target_incoming=("$inc")
           break
           ;;
         esac
@@ -1371,6 +1451,33 @@ for i in "${!targets[@]}"; do
       omarchy-plugin-update "$t" --yes || rc=1
     else
       omarchy-plugin-update "$t" || rc=1
+    fi
+    ;;
+  commit)
+    if commit_local_changes "$t"; then
+      if (( LAST_COMMIT_SAVED )); then
+        inc_after=${target_incoming[i]:-0}
+        if (( inc_after > 0 )); then
+          echo
+          if confirm "Merge $(plural "$inc_after" "creator update" "creator updates") onto your saved changes now?"; then
+            if graft_one "$t"; then
+              if (( LAST_GRAFT_CHANGED )); then
+                push_to_fork "$PLUGINS_DIR/$t" || rc=1
+              fi
+            else
+              rc=1
+            fi
+          elif has_real_upstream "$PLUGINS_DIR/$t"; then
+            push_to_fork "$PLUGINS_DIR/$t" || rc=1
+          fi
+        elif has_real_upstream "$PLUGINS_DIR/$t"; then
+          push_to_fork "$PLUGINS_DIR/$t" || rc=1
+        else
+          echo "Graft will keep your saved changes on top of future creator updates (run 'omarchy-plugin-fork' anytime to back them up to GitHub)."
+        fi
+      fi
+    else
+      rc=1
     fi
     ;;
   reset)
